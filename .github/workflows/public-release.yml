@@ -224,9 +224,11 @@ jobs:
                   "size": len(data),
               }
 
+          commit_subj = subprocess.run(["git", "log", "-1", "--pretty=%s"], capture_output=True, text=True).stdout.strip()
+          notes_text = f"Diehao {tag}: {commit_subj}" if commit_subj else f"Diehao {tag} release"
           manifest = {
               "version": ver,
-              "notes": f"Diehao {tag}: idle RAM optimization, native zero-DSH vault_action secret broker, Muse web history sync, proxy pool first-byte failover, and 30-worker Commander.",
+              "notes": notes_text,
               "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
               "release_page_url": f"https://github.com/{repo}/releases/tag/{tag}",
               "platforms": {
