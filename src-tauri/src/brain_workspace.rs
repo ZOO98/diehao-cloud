@@ -1,3 +1,5 @@
+// Copyright (c) 2026 ZOO98
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 //! Muse-style local Brain Workspace engine (`SOUL.md`, `AGENTS.md`, `IDENTITY.md`, `USER.md`, `MEMORY.md` + `skills/`).
 //!
 //! Provides:

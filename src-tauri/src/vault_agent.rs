@@ -1,3 +1,5 @@
+// Copyright (c) 2026 ZOO98
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine as _;

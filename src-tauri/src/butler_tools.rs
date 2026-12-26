@@ -1,3 +1,5 @@
+// Copyright (c) 2026 ZOO98
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 //! Cross-platform built-in Diehao Control Tools + HTTP MCP tool loop for OpenAI-compatible API agents
 //! (such as the built-in Butler「管家」) on BOTH Desktop AND Mobile (Android/iOS).
 //!

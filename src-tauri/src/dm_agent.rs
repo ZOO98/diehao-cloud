@@ -1,3 +1,5 @@
+// Copyright (c) 2026 ZOO98
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 //! Native silent cross-agent direct messaging channel (`dm_action`).
 //!
 //! Allows any member in single chat (e.g. Muse「源氏」) to privately consult or delegate

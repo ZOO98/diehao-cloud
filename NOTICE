@@ -1,0 +1,54 @@
+Multi-Agent Account Manager (叠号 / Diehao) — Attribution & Modification Notice
+=============================================================================
+
+Original Project & Upstream Author
+----------------------------------
+This repository (`ZOO98/multi-agent-account-manager`) is a personal working fork
+derived from **叠号 (Multi-Agent Account Manager)**, created and maintained by
+the original author **ldjx7**:
+
+- Original Author: ldjx7 (https://github.com/ldjx7 | X: @ldjx_7)
+- Upstream Repository: https://github.com/ldjx7/multi-agent-account-manager
+- Official Website: https://diehao.ldjx7.qzz.io
+- Upstream License: Apache License, Version 2.0 (see ./LICENSE)
+
+All original upstream source code and all modifications made by ZOO98 to
+upstream files remain licensed under the Apache License, Version 2.0. All
+original copyright, attribution, community, and website notices of ldjx7 are
+preserved intact.
+
+Summary of Modifications Made by ZOO98 (Apache-2.0 Section 4(b) Notice)
+-----------------------------------------------------------------------
+Compared with upstream `ldjx7/multi-agent-account-manager`, ZOO98 modified the
+following areas for personal workflows and self-built releases:
+
+- Core session, direct chat, group chat & desktop tool integration:
+  - `src-tauri/src/session_manager/{mod.rs,direct_chat.rs,group_chat.rs,group_execution.rs,notes_desktop_tools.rs,cloud_sync.rs,media_cache.rs}`
+  - `src-tauri/src/{lib.rs,group_orchestrator.rs,group_transport.rs,desktop_tools.rs,mcp_bridge.rs,protocol_muse.rs,proxy_bridge.rs,storage.rs,sync_bundle.rs,updater.rs}`
+- Frontend workspace & brain editor UI:
+  - `src/{main.ts,styles.css,types.ts}`
+- Android & desktop build / updater metadata:
+  - `package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`,
+    `src-tauri/plugins/account-session/android/.../AccountSessionPlugin.kt`
+- CI workflow replacement:
+  - Removed upstream workflows (`release.yml`, `sync-server-docker.yml`,
+    `sync-sponsors-readme.yml`) on this fork to avoid redundant upstream runs
+    and added `.github/workflows/public-release.yml` targeting ZOO98's own
+    fork releases (`com.zoo98.diehao` Android package ID).
+
+Independent New Modules Added by ZOO98
+--------------------------------------
+The following newly authored standalone modules are Copyright (c) 2026 ZOO98
+and are additionally accompanied by the MIT + No Capture License (MITNC-1.1,
+SPDX-License-Identifier: LicenseRef-MITNC-1.1; see ./LICENSE-MITNC):
+
+- `src-tauri/src/brain_workspace.rs` — Local file-based Brain Workspace engine
+- `src-tauri/src/butler_tools.rs` — Cross-platform built-in control tools & HTTP MCP loop
+- `src-tauri/src/dm_agent.rs` — Silent cross-agent direct messaging channel (`dm_action`)
+- `src-tauri/src/vault_agent.rs` — Zero-plaintext local secret broker (`vault_action`)
+
+Disclaimer
+----------
+This fork is maintained independently by ZOO98 for personal use and is NOT an
+official release of ldjx7. For the official release and upstream support, please
+visit https://github.com/ldjx7/multi-agent-account-manager.

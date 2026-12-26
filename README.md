@@ -1,6 +1,6 @@
-> **⚠️ 个人使用声明**：本仓库为 ZOO98 个人日常使用与自编译维护分支，**可能包含未充分验证的实验性功能或测试内容**；如需稳定原版请移步上游 [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager)。
+> **⚠️ 来源与个人使用声明**：本仓库基于原作者 **`@ldjx7`** 的开源项目 **[ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager)**（[Apache-2.0](./LICENSE)）二次开发，为 ZOO98 个人日常使用与自编译维护分支，**非原作者官方版本，可能包含未充分验证的实验性功能或测试内容**；如需官方稳定原版请移步上游仓库。完整来源与修改清单见 [NOTICE](./NOTICE)。
 >
-> **ZOO98 增强公开版**：含 Muse 风格分文件内置大脑工作区（`SOUL/AGENTS/IDENTITY/USER/MEMORY` + 按需 `skills/`）、真多轮上下文、统一桌面/控制面/Studio/MCP 工具循环、空闲内存深度回收、零 DSH 隐式密钥通道（`vault_action`）、Muse 协议同步网页主会话、代理池首字节假死秒切、30 并发指挥官与 21 个控制面 MCP，支持 Windows & Android 直接从此仓库 Releases 自动更新。配套 DSH / Vault / Antigravity 插件见 [ZOO98/diehao-dsh-plugin](https://github.com/ZOO98/diehao-dsh-plugin)。上游原始代码沿用 [Apache-2.0](./LICENSE)，ZOO98 新增代码与插件采用正版 [MITNC-1.1（MIT + No Capture / 原 MIT + No Claude）](./LICENSE-MITNC)。
+> **ZOO98 增强公开版**：含 Muse 风格分文件内置大脑工作区（`SOUL/AGENTS/IDENTITY/USER/MEMORY` + 按需 `skills/`）、真多轮上下文、统一桌面/控制面/Studio/MCP 工具循环、跨成员静默直连（`dm_action`）与文件回传、空闲内存深度回收、零 DSH 隐式密钥通道（`vault_action`）、Muse 网页端协议同步、代理池首字节假死秒切、30 并发指挥官与 21 个控制面 MCP，支持 Windows & Android 从本分支 Releases 自动更新。配套 DSH / Vault / Antigravity 插件见 [ZOO98/diehao-dsh-plugin](https://github.com/ZOO98/diehao-dsh-plugin)。上游原始代码及对其的修改均严格沿用 [Apache-2.0](./LICENSE)，仅 ZOO98 独立新增模块采用 [MITNC-1.1（MIT + No Capture）](./LICENSE-MITNC)。
 
 # 叠号（Multi-Agent Account Manager）
 
@@ -148,5 +148,6 @@ cd sync-server-cf && npx wrangler deploy
 
 ## 参考与许可
 
+- **原作者与上游项目**：感谢原作者 **[@ldjx7](https://github.com/ldjx7)**（[X `@ldjx_7`](https://x.com/ldjx_7)）创作并开源 **[ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager)**（官网：[diehao.ldjx7.qzz.io](https://diehao.ldjx7.qzz.io)）。本分支所有上游原始代码及对上游文件的修改均严格遵循 [Apache-2.0](LICENSE) 协议，完整修改与归属声明见 [NOTICE](NOTICE)；仅 ZOO98 独立新增的模块附带 [MITNC-1.1](LICENSE-MITNC)。
 - 参考项目：[qybaihe/botark](https://github.com/qybaihe/botark)（原生协议思路）、[Resinat/Resin](https://github.com/Resinat/Resin)（粘性代理路由）。
 - 基于 [Apache-2.0](LICENSE) 开源，感谢 [LINUX DO](https://linux.do/) 社区。本仓库为可独立构建的开源社区版；官方 Releases 可能额外包含闭源 Pro 扩展模块。

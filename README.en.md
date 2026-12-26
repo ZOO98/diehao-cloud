@@ -1,4 +1,4 @@
-> **Personal Use Notice**: This repository is ZOO98's personal build and working fork. **It may contain experimental features or work-in-progress test changes.** For the official upstream release, please see [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager). Upstream code remains under [Apache-2.0](./LICENSE); ZOO98 additions are licensed under [MITNC-1.1](./LICENSE-MITNC).
+> **Attribution & Personal Use Notice**: This repository is a personal working fork by ZOO98 based on **[ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager)** created by **[@ldjx7](https://github.com/ldjx7)** ([Apache-2.0](./LICENSE)). **It is not an official upstream release and may contain experimental features or work-in-progress changes.** For the official release, please visit the upstream repository. All upstream code and modifications to upstream files remain under [Apache-2.0](./LICENSE) (see [NOTICE](./NOTICE)); only ZOO98's independent newly added modules carry [MITNC-1.1](./LICENSE-MITNC).
 
 # Multi-Agent Account Manager (Diehao)
 
@@ -146,5 +146,6 @@ cd sync-server-cf && npx wrangler deploy
 
 ## Credits & License
 
+- **Original Author & Upstream**: Created by **[@ldjx7](https://github.com/ldjx7)** ([X `@ldjx_7`](https://x.com/ldjx_7)) at **[ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager)** ([diehao.ldjx7.qzz.io](https://diehao.ldjx7.qzz.io)). All upstream code and modifications to upstream files remain licensed under [Apache-2.0](LICENSE); see [NOTICE](NOTICE) for the full attribution and modification list. Independent new modules authored by ZOO98 additionally carry [MITNC-1.1](LICENSE-MITNC).
 - References: [qybaihe/botark](https://github.com/qybaihe/botark), [Resinat/Resin](https://github.com/Resinat/Resin).
 - Licensed under [Apache-2.0](LICENSE). Active in [LINUX DO](https://linux.do/). This repo is the standalone open-source Community Edition; official Releases may include closed-source Pro extensions.
