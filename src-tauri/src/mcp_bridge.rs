@@ -3416,7 +3416,7 @@ mod tests {
   #[test]
   fn diehao_mcp_tools_list_and_account_sanitization() {
     let tools = diehao_tools_to_mcp_list();
-    assert_eq!(tools.len(), 21);
+    assert_eq!(tools.len(), 22);
     for expected in [
       "diehao_list_accounts",
       "diehao_ask_account",

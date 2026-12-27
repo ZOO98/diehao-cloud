@@ -2416,7 +2416,7 @@ mod tests {
       "pool-optimistic",
       vec![blackhole_url, live_url],
       None,
-      false,
+      true,
     )
     .unwrap();
 
