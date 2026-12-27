@@ -34,7 +34,7 @@ pub async fn verify_remote_control_sync_access(
   #[cfg(not(has_local_extensions))]
   {
     let _ = (app, sync_url);
-    Err("开源版与自建同步服务不支持远程指令控制电脑，仅支持同步账号、Cookie、代理池与聊天记录".to_string())
+    Err("当前同步服务暂不支持远程指令控制电脑，仅支持同步账号、Cookie、代理池与聊天记录".to_string())
   }
 }
 
@@ -79,7 +79,7 @@ pub async fn start_pro_background_services(
   }
   #[cfg(not(has_local_extensions))]
   {
-    let _ = (app, mgr);
+    crate::local_gateway::start_if_enabled(app, mgr).await;
   }
 }
 
@@ -149,7 +149,15 @@ pub async fn sync_restored_local_gateway(
       local::local_gateway::stop_global();
     }
   }
-  #[cfg(not(all(has_local_extensions, desktop)))]
+  #[cfg(all(not(has_local_extensions), desktop))]
+  {
+    if enabled {
+      crate::local_gateway::start_if_enabled(app, mgr).await;
+    } else {
+      crate::local_gateway::stop_global();
+    }
+  }
+  #[cfg(not(desktop))]
   {
     let _ = (app, mgr, enabled);
   }
@@ -175,4 +183,6 @@ pub async fn execute_studio_mcp_tool(
 pub fn on_app_exit() {
   #[cfg(has_local_extensions)]
   local::on_app_exit();
+  #[cfg(not(has_local_extensions))]
+  crate::local_gateway::stop_global();
 }

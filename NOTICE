@@ -45,10 +45,12 @@ SPDX-License-Identifier: LicenseRef-MITNC-1.1; see ./LICENSE-MITNC):
 - `src-tauri/src/brain_workspace.rs` — Local file-based Brain Workspace engine
 - `src-tauri/src/butler_tools.rs` — Cross-platform built-in control tools & HTTP MCP loop
 - `src-tauri/src/dm_agent.rs` — Silent cross-agent direct messaging channel (`dm_action`)
+- `src-tauri/src/local_gateway.rs` — Open-source Local HTTP API Gateway (OpenAI / Anthropic / Muse Multimodal reverse proxy)
 - `src-tauri/src/vault_agent.rs` — Zero-plaintext local secret broker (`vault_action`)
 
 Disclaimer
 ----------
-This fork is maintained independently by ZOO98 for personal use and is NOT an
-official release of ldjx7. For the official release and upstream support, please
-visit https://github.com/ldjx7/multi-agent-account-manager.
+This fork is maintained strictly by ZOO98 for personal testing and experiments,
+and is NOT recommended for other users. It is NOT an official release of ldjx7.
+For the official stable release and upstream support, please visit
+https://github.com/ldjx7/multi-agent-account-manager.

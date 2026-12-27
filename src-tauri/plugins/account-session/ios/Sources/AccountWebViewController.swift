@@ -292,6 +292,16 @@ final class AccountSessionCoordinator {
     vc?.revealCommittedSession(switchSeq: spec.switchSeq, viewInstanceId: spec.viewInstanceId, title: title)
   }
 
+  func updateActiveProxy(switchSeq: UInt64, proxyUrl: String?) {
+    lock.lock()
+    let cur = activeSpec
+    let vc = controllerRef
+    let valid = cur != nil && latestSwitchSeq == switchSeq && cur?.switchSeq == switchSeq
+    lock.unlock()
+    guard valid else { return }
+    vc?.applyUpdatedProxyUrl(proxyUrl)
+  }
+
   func invalidateAndClose(_ nextSeq: UInt64) -> AccountWebViewController? {
     lock.lock()
     defer { lock.unlock() }
@@ -488,6 +498,8 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   private var mainWebView: WKWebView?
   private var popupWebView: WKWebView?
   private var popupCommitted = false
+  private var isConnectorOAuthPopup = false
+  private var isConnectorOAuthMain = false
   private var pendingDismiss = false
   private var activeDownloads: [ObjectIdentifier: (download: AnyObject, file: URL?, hintName: String?, mimeType: String?)] = [:]
   private var jsDownloadSessions: [String: (fileUrl: URL, handle: FileHandle, filename: String, mimeType: String, totalBytes: Int64)] = [:]
@@ -612,6 +624,44 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
 """#
 
   var currentMainWebView: WKWebView? { mainWebView }
+
+  func applyUpdatedProxyUrl(_ proxyUrl: String?) {
+    guard #available(iOS 17.0, *) else { return }
+    let normalized = proxyUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let nextVal = (normalized?.isEmpty == false) ? normalized : nil
+    let prevVal = currentSpec.proxyUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let cleanPrev = (prevVal?.isEmpty == false) ? prevVal : nil
+    if nextVal == cleanPrev {
+      return
+    }
+    let old = currentSpec
+    currentSpec = MobileAccountSessionSpec(
+      providerId: old.providerId,
+      providerName: old.providerName,
+      uuid: old.uuid,
+      alias: old.alias,
+      autoAlias: old.autoAlias,
+      entryUrl: old.entryUrl,
+      allowedHosts: old.allowedHosts,
+      proxyUrl: nextVal,
+      timezone: old.timezone,
+      timezoneInitScript: old.timezoneInitScript,
+      switchSeq: old.switchSeq,
+      viewInstanceId: old.viewInstanceId,
+      isColdStart: old.isColdStart,
+      desktopBridgeScript: old.desktopBridgeScript
+    )
+    guard let wv = mainWebView else { return }
+    if let raw = nextVal, let cfg = Self.buildHttpConnectProxyConfig(raw: raw) {
+      wv.configuration.websiteDataStore.proxyConfigurations = [cfg]
+    } else if nextVal == nil {
+      wv.configuration.websiteDataStore.proxyConfigurations = []
+    }
+    let curUrl = wv.url?.absoluteString ?? ""
+    if (curUrl.isEmpty || curUrl == "about:blank"), let entry = URL(string: currentSpec.entryUrl) {
+      wv.load(URLRequest(url: entry))
+    }
+  }
 
   private static var safariUserAgent: String {
     if UIDevice.current.userInterfaceIdiom == .pad {
@@ -834,6 +884,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     capturedTypedIdentity = ""
     staleResetDone = false
     hasConfirmedAuth = false
+    isConnectorOAuthMain = false
     backButton.setTitle(AccountSessionLanguage.text("← 返回", "← Back"), for: .normal)
     reloadButton.setTitle(AccountSessionLanguage.text("刷新", "Refresh"), for: .normal)
     popupCloseButton.setTitle(AccountSessionLanguage.text("关闭弹窗", "Close"), for: .normal)
@@ -1187,7 +1238,37 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     closePopupWebView()
   }
 
+  private func isMuseConnectorOAuthUrl(_ url: URL) -> Bool {
+    guard url.scheme?.lowercased() == "https", let host = url.host?.lowercased() else {
+      return false
+    }
+    if host == "accounts.google.com" || host.hasSuffix(".accounts.google.com") {
+      return false
+    }
+    if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+       let items = comps.queryItems {
+      let keys = Set(items.map(\.name))
+      if (keys.contains("client_id") && (!keys.isDisjoint(with: ["redirect_uri", "response_type", "scope", "state"])))
+        || (keys.contains("response_type") && keys.contains("redirect_uri")) {
+        return true
+      }
+    }
+    let path = url.path.lowercased()
+    let oauthPaths = ["/oauth", "/authorize", "/consent", "/connect/", "/connectors/", "/mcp/oauth", "/sso", "/login/oauth", "/dialog/oauth"]
+    if oauthPaths.contains(where: { path.contains($0) }) {
+      return true
+    }
+    let brokerHosts = [
+      "pipedream.com", "composio.dev", "nango.dev", "merge.dev", "paragon.com", "smithery.ai",
+      "login.microsoftonline.com", "login.live.com", "auth.atlassian.com", "api.notion.com",
+      "accounts.spotify.com", "okta.com", "auth0.com", "duosecurity.com",
+      "open.feishu.cn", "open.larksuite.com", "login.dingtalk.com",
+    ]
+    return brokerHosts.contains(where: { host == $0 || host.hasSuffix(".\($0)") })
+  }
+
   private func closePopupWebView() {
+    isConnectorOAuthPopup = false
     if let popup = popupWebView,
        popup.configuration.userContentController !== mainWebView?.configuration.userContentController {
       popup.configuration.userContentController.removeScriptMessageHandler(forName: "maamDownload")
@@ -1279,11 +1360,29 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     }
     if targetIsAllowed
       || (currentSpec.providerId == "muse" && AccountSessionCoordinator.shared.isGoogleAuthSupportHost(url)) {
+      if webView !== popupWebView && targetIsAllowed {
+        isConnectorOAuthMain = false
+      }
       if webView === popupWebView, let host = url.host {
         popupDomainLabel.text = "🔒 \(host)"
       }
       decisionHandler(.allow)
       return
+    }
+    if currentSpec.providerId == "muse" && scheme == "https" {
+      if webView === popupWebView && (isConnectorOAuthPopup || isMuseConnectorOAuthUrl(url)) {
+        isConnectorOAuthPopup = true
+        if let host = url.host {
+          popupDomainLabel.text = "🔒 \(host)"
+        }
+        decisionHandler(.allow)
+        return
+      }
+      if webView !== popupWebView && (isConnectorOAuthMain || isMuseConnectorOAuthUrl(url)) {
+        isConnectorOAuthMain = true
+        decisionHandler(.allow)
+        return
+      }
     }
     if navigationAction.request.httpMethod == "GET",
        (navigationAction.navigationType == .linkActivated || navigationAction.navigationType == .other),

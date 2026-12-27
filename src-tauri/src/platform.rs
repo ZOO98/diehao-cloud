@@ -148,6 +148,42 @@ pub fn set_prevent_sleep(enabled: bool) {
   }
 }
 
+#[cfg(target_os = "macos")]
+pub fn disable_macos_app_nap() {
+  use objc2::rc::Retained;
+  use objc2::runtime::{AnyClass, AnyObject};
+  use objc2_foundation::NSString;
+  use std::sync::OnceLock;
+
+  // NSActivityUserInitiatedAllowingIdleSystemSleep (verified in macOS SDK NSProcessInfo.h):
+  // prevents App Nap throttling while preserving normal system idle sleep.
+  const NS_ACTIVITY_USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP: u64 =
+    0x00FF_FFFFu64 & !(1u64 << 20);
+  static MACOS_APP_NAP_ACTIVITY: OnceLock<usize> = OnceLock::new();
+  if MACOS_APP_NAP_ACTIVITY.get().is_some() {
+    return;
+  }
+  unsafe {
+    let Some(cls) = AnyClass::get(c"NSProcessInfo") else {
+      return;
+    };
+    let info: *mut AnyObject = objc2::msg_send![cls, processInfo];
+    if info.is_null() {
+      return;
+    }
+    let reason = NSString::from_str("Keep embedded AI session WebViews responsive");
+    let activity: Option<Retained<AnyObject>> = objc2::msg_send![
+      info,
+      beginActivityWithOptions: NS_ACTIVITY_USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP,
+      reason: &*reason
+    ];
+    if let Some(act) = activity {
+      let raw = Retained::into_raw(act) as usize;
+      let _ = MACOS_APP_NAP_ACTIVITY.set(raw);
+    }
+  }
+}
+
 #[cfg(desktop)]
 pub fn shutdown_prevent_sleep() {
   set_prevent_sleep(false);
@@ -724,10 +760,18 @@ pub fn format_account_proxy(proxy: &url::Url) -> String {
 }
 
 #[cfg(windows)]
+pub const WINDOWS_DEFAULT_ACCOUNT_BROWSER_ARGS: &str =
+  "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+   --disable-background-timer-throttling \
+   --disable-renderer-backgrounding \
+   --disable-backgrounding-occluded-windows \
+   --autoplay-policy=no-user-gesture-required \
+   --disk-cache-size=33554432 --media-cache-size=16777216";
+
+#[cfg(windows)]
 pub fn windows_proxy_browser_args(proxy: &url::Url) -> String {
   format!(
-    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
-     --autoplay-policy=no-user-gesture-required --proxy-server={}",
+    "{WINDOWS_DEFAULT_ACCOUNT_BROWSER_ARGS} --proxy-server={}",
     format_account_proxy(proxy)
   )
 }
@@ -739,15 +783,11 @@ pub fn with_windows_account_proxy(
   app_id: &str,
 ) -> Result<tauri::webview::WebviewBuilder<tauri::Wry>, String> {
   let Some(proxy) = proxy else {
-    return Ok(builder);
+    return Ok(builder.additional_browser_args(WINDOWS_DEFAULT_ACCOUNT_BROWSER_ARGS));
   };
   check_windows_proxy_overrides(app_id)?;
   let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy)?;
-  Ok(if effective.port().is_some() {
-    builder.proxy_url(effective)
-  } else {
-    builder.additional_browser_args(&windows_proxy_browser_args(&effective))
-  })
+  Ok(builder.additional_browser_args(&windows_proxy_browser_args(&effective)))
 }
 
 #[cfg(windows)]
@@ -1047,7 +1087,10 @@ unsafe fn apply_macos_proxy_to_wkwebview(
   let store = view.configuration().websiteDataStore();
   let responds: Bool = objc2::msg_send![&*store, respondsToSelector: objc2::sel!(setProxyConfigurations:)];
   if !responds.as_bool() {
-    return Err("当前 macOS 系统版本的 WebKit 不支持按账号隔离代理配置".to_string());
+    if proxy_url.is_none() {
+      return Ok(());
+    }
+    return Err("macOS 13 系统 WebKit 不支持网页端单账号独立代理（仅 macOS 14+ 支持）；已登录的 Muse/Hark 账号请切至「轻量模式」走独立节点，未登录账号可先导入 Cookie 或暂用系统网络登录后再绑节点".to_string());
   }
   let configurations = proxy_url
     .map(create_http_connect_proxy)
@@ -2116,17 +2159,21 @@ fn create_http_connect_proxy(
 ) -> Result<objc2::rc::Retained<objc2_foundation::NSObject>, String> {
   use objc2::rc::Retained;
   use objc2_foundation::NSObject;
-  use std::ffi::{c_char, CString};
+  use std::ffi::{c_char, c_void, CString};
 
   #[link(name = "Network", kind = "framework")]
+  unsafe extern "C" {}
+
   unsafe extern "C" {
-    fn nw_endpoint_create_host(host: *const c_char, port: *const c_char) -> *mut NSObject;
-    fn nw_proxy_config_create_http_connect(
-      endpoint: *const NSObject,
-      tls_options: *const NSObject,
-    ) -> *mut NSObject;
-    fn nw_proxy_config_set_failover_allowed(proxy: *const NSObject, allowed: bool);
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
   }
+
+  type NwEndpointCreateHostFn = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut NSObject;
+  type NwProxyConfigCreateHttpConnectFn =
+    unsafe extern "C" fn(*const NSObject, *const NSObject) -> *mut NSObject;
+  type NwProxyConfigSetFailoverAllowedFn = unsafe extern "C" fn(*const NSObject, bool);
+
+  const RTLD_DEFAULT: *mut c_void = (-2isize) as *mut c_void;
 
   let host = url.host_str().ok_or_else(|| "缺少代理主机".to_string())?;
   let port = url
@@ -2135,6 +2182,17 @@ fn create_http_connect_proxy(
   let host = CString::new(host.trim_matches(['[', ']'])).map_err(|_| "代理主机无效".to_string())?;
   let port = CString::new(port.to_string()).map_err(|_| "代理端口无效".to_string())?;
   unsafe {
+    let endpoint_ptr = dlsym(RTLD_DEFAULT, c"nw_endpoint_create_host".as_ptr());
+    let create_ptr = dlsym(RTLD_DEFAULT, c"nw_proxy_config_create_http_connect".as_ptr());
+    let failover_ptr = dlsym(RTLD_DEFAULT, c"nw_proxy_config_set_failover_allowed".as_ptr());
+    if endpoint_ptr.is_null() || create_ptr.is_null() || failover_ptr.is_null() {
+      return Err("macOS 13 系统 WebKit 不支持网页端单账号独立代理（仅 macOS 14+ 支持）；已登录的 Muse/Hark 账号请切至「轻量模式」走独立节点，未登录账号可先导入 Cookie 或暂用系统网络登录后再绑节点".to_string());
+    }
+    let nw_endpoint_create_host: NwEndpointCreateHostFn = std::mem::transmute(endpoint_ptr);
+    let nw_proxy_config_create_http_connect: NwProxyConfigCreateHttpConnectFn =
+      std::mem::transmute(create_ptr);
+    let nw_proxy_config_set_failover_allowed: NwProxyConfigSetFailoverAllowedFn =
+      std::mem::transmute(failover_ptr);
     let endpoint = Retained::from_raw(nw_endpoint_create_host(host.as_ptr(), port.as_ptr()))
       .ok_or_else(|| "无法创建代理端点".to_string())?;
     let proxy = Retained::from_raw(nw_proxy_config_create_http_connect(&*endpoint, std::ptr::null()))
@@ -2142,6 +2200,431 @@ fn create_http_connect_proxy(
     nw_proxy_config_set_failover_allowed(&*proxy, false);
     Ok(proxy)
   }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_supports_per_webview_proxy() -> bool {
+  static SUPPORTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+  *SUPPORTS.get_or_init(|| {
+    use objc2::runtime::Bool;
+    let cls = objc2::class!(WKWebsiteDataStore);
+    let responds: Bool = unsafe {
+      objc2::msg_send![cls, instancesRespondToSelector: objc2::sel!(setProxyConfigurations:)]
+    };
+    responds.as_bool()
+  })
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_supports_persistent_data_stores() -> bool {
+  static SUPPORTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+  *SUPPORTS.get_or_init(|| {
+    use objc2::runtime::Bool;
+    let cls = objc2::class!(WKWebsiteDataStore);
+    let responds: Bool = unsafe {
+      objc2::msg_send![cls, respondsToSelector: objc2::sel!(dataStoreForIdentifier:)]
+    };
+    responds.as_bool()
+  })
+}
+
+#[cfg(target_os = "macos")]
+mod macos13_store_registry {
+  use objc2::rc::Retained;
+  use objc2_web_kit::WKWebsiteDataStore;
+  use std::cell::RefCell;
+  use std::collections::HashMap;
+  use uuid::Uuid;
+
+  thread_local! {
+    static STORES: RefCell<HashMap<Uuid, Retained<WKWebsiteDataStore>>> = RefCell::new(HashMap::new());
+  }
+
+  pub fn register_store(uuid: Uuid, store: Retained<WKWebsiteDataStore>) {
+    STORES.with(|m| {
+      if let Ok(mut guard) = m.try_borrow_mut() {
+        guard.insert(uuid, store);
+      }
+    });
+  }
+
+  pub fn get_store(uuid: Uuid) -> Option<Retained<WKWebsiteDataStore>> {
+    STORES.with(|m| {
+      let guard = m.try_borrow().ok()?;
+      guard.get(&uuid).cloned()
+    })
+  }
+
+  pub fn remove_store(uuid: Uuid) {
+    STORES.with(|m| {
+      if let Ok(mut guard) = m.try_borrow_mut() {
+        guard.remove(&uuid);
+      }
+    });
+  }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredMacos13Cookie {
+  spec: ImportedCookieSpec,
+  expires_at_ms: Option<u64>,
+}
+
+#[cfg(target_os = "macos")]
+fn macos13_cookie_file_path(app_data_dir: &Path, uuid: Uuid) -> std::path::PathBuf {
+  app_data_dir
+    .join("macos13_cookies")
+    .join(format!("{}.json", uuid.hyphenated()))
+}
+
+#[cfg(target_os = "macos")]
+fn load_macos13_disk_cookies(app_data_dir: &Path, uuid: Uuid) -> Vec<StoredMacos13Cookie> {
+  let path = macos13_cookie_file_path(app_data_dir, uuid);
+  let now_ms = crate::storage::now_ms();
+  let Ok(raw) = std::fs::read_to_string(&path) else {
+    return Vec::new();
+  };
+  let Ok(list) = serde_json::from_str::<Vec<StoredMacos13Cookie>>(&raw) else {
+    return Vec::new();
+  };
+  list
+    .into_iter()
+    .filter(|c| c.expires_at_ms.is_none_or(|exp| exp > now_ms))
+    .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn save_macos13_disk_cookies(app_data_dir: &Path, uuid: Uuid, cookies: &[StoredMacos13Cookie]) {
+  let path = macos13_cookie_file_path(app_data_dir, uuid);
+  if let Some(parent) = path.parent() {
+    let _ = std::fs::create_dir_all(parent);
+  }
+  if let Ok(json) = serde_json::to_string(cookies) {
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, json).is_ok() {
+      let _ = std::fs::rename(&tmp, &path);
+    }
+  }
+}
+
+#[cfg(target_os = "macos")]
+fn merge_macos13_disk_cookies(
+  app_data_dir: &Path,
+  uuid: Uuid,
+  incoming: &[ImportedCookieSpec],
+  clear_hosts: &[String],
+) {
+  let now_ms = crate::storage::now_ms();
+  let clear_clean: Vec<String> = clear_hosts
+    .iter()
+    .map(|h| h.trim().trim_start_matches('.').to_ascii_lowercase())
+    .filter(|h| !h.is_empty())
+    .collect();
+  let mut list = load_macos13_disk_cookies(app_data_dir, uuid);
+  if !clear_clean.is_empty() {
+    list.retain(|entry| {
+      let dom = entry.spec.domain.trim_start_matches('.').to_ascii_lowercase();
+      !clear_clean
+        .iter()
+        .any(|h| crate::providers::host_matches(&dom, h))
+    });
+  }
+  for spec in incoming {
+    let dom_lower = spec.domain.to_ascii_lowercase();
+    let opposite = match dom_lower.strip_prefix('.') {
+      Some(bare) => bare.to_string(),
+      None => format!(".{dom_lower}"),
+    };
+    list.retain(|entry| {
+      !(entry.spec.name == spec.name
+        && entry.spec.path == spec.path
+        && (entry.spec.domain.eq_ignore_ascii_case(&dom_lower)
+          || entry.spec.domain.eq_ignore_ascii_case(&opposite)))
+    });
+    let expires_at_ms = spec.max_age_secs.map(|secs| {
+      now_ms.saturating_add((secs.clamp(1, 365 * 86_400) as u64).saturating_mul(1000))
+    });
+    list.push(StoredMacos13Cookie {
+      spec: spec.clone(),
+      expires_at_ms,
+    });
+  }
+  save_macos13_disk_cookies(app_data_dir, uuid, &list);
+}
+
+#[cfg(target_os = "macos")]
+fn snapshot_ns_cookies_to_macos13_disk(
+  app_data_dir: &Path,
+  uuid: Uuid,
+  ns_cookies: &[objc2::rc::Retained<objc2_foundation::NSHTTPCookie>],
+) {
+  let now_ms = crate::storage::now_ms();
+  let mut out = Vec::new();
+  for cookie in ns_cookies {
+    let expires_at_ms = cookie
+      .expiresDate()
+      .and_then(|date| unix_secs_f64_to_ms(date.timeIntervalSince1970()));
+    let expired = expires_at_ms.is_some_and(|exp| exp <= now_ms)
+      || cookie.expiresDate().is_some_and(|date| date.timeIntervalSinceNow() <= 0.0);
+    if expired {
+      continue;
+    }
+    let name = cookie.name().to_string();
+    let raw_domain = cookie.domain().to_string();
+    if name.is_empty() || raw_domain.trim().is_empty() {
+      continue;
+    }
+    let value = cookie.value().to_string();
+    let path = cookie.path().to_string();
+    let max_age_secs = expires_at_ms
+      .map(|exp| ((exp.saturating_sub(now_ms)) / 1000).clamp(1, 365 * 86_400) as i64);
+    let same_site = normalize_same_site(
+      cookie
+        .sameSitePolicy()
+        .as_ref()
+        .map(ToString::to_string)
+        .as_deref(),
+    );
+    out.push(StoredMacos13Cookie {
+      spec: ImportedCookieSpec {
+        name,
+        value,
+        domain: raw_domain,
+        path,
+        secure: cookie.isSecure(),
+        http_only: cookie.isHTTPOnly(),
+        same_site,
+        max_age_secs,
+      },
+      expires_at_ms,
+    });
+  }
+  if !out.is_empty() {
+    save_macos13_disk_cookies(app_data_dir, uuid, &out);
+  }
+}
+
+#[cfg(target_os = "macos")]
+fn build_url_cookies_from_macos13_disk(
+  app_data_dir: &Path,
+  uuid: Uuid,
+  host: &str,
+  path: &str,
+) -> (String, CookieExpirySummary) {
+  let now_ms = crate::storage::now_ms();
+  let list = load_macos13_disk_cookies(app_data_dir, uuid);
+  let mut pairs = Vec::new();
+  let mut metas = Vec::new();
+  for entry in list {
+    let domain = entry.spec.domain.to_ascii_lowercase();
+    let domain_matches = match domain.strip_prefix('.') {
+      Some(d) => {
+        host == d || host.strip_suffix(d).is_some_and(|prefix| prefix.ends_with('.'))
+      }
+      None => host == domain,
+    };
+    let cookie_path = &entry.spec.path;
+    let path_matches = path == cookie_path
+      || path
+        .strip_prefix(cookie_path.as_str())
+        .is_some_and(|suffix| cookie_path.ends_with('/') || suffix.starts_with('/'));
+    if domain_matches && path_matches {
+      metas.push(CookieMeta {
+        name: entry.spec.name.clone(),
+        http_only: entry.spec.http_only,
+        session_only: entry.expires_at_ms.is_none(),
+        expires_at_ms: entry.expires_at_ms,
+      });
+      pairs.push((cookie_path.len(), format!("{}={}", entry.spec.name, entry.spec.value)));
+    }
+  }
+  pairs.sort_by_key(|(path_len, _)| std::cmp::Reverse(*path_len));
+  let header = pairs
+    .into_iter()
+    .map(|(_, pair)| pair)
+    .collect::<Vec<_>>()
+    .join("; ");
+  let summary = summarize_cookie_expiry(&metas, now_ms);
+  (header, summary)
+}
+
+#[cfg(target_os = "macos")]
+fn build_host_specs_from_macos13_disk(
+  app_data_dir: &Path,
+  uuid: Uuid,
+  allowed_hosts: &[String],
+) -> Vec<ImportedCookieSpec> {
+  let now_ms = crate::storage::now_ms();
+  load_macos13_disk_cookies(app_data_dir, uuid)
+    .into_iter()
+    .filter_map(|entry| {
+      let domain_norm = entry
+        .spec
+        .domain
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+      if domain_norm.is_empty()
+        || (!allowed_hosts.is_empty()
+          && !allowed_hosts
+            .iter()
+            .any(|allowed| crate::providers::host_matches(&domain_norm, allowed)))
+      {
+        return None;
+      }
+      let mut spec = entry.spec;
+      if let Some(exp) = entry.expires_at_ms {
+        spec.max_age_secs = Some(((exp.saturating_sub(now_ms)) / 1000).clamp(1, 365 * 86_400) as i64);
+      }
+      Some(spec)
+    })
+    .collect()
+}
+
+#[cfg(target_os = "macos")]
+#[cfg(target_os = "macos")]
+pub fn unregister_macos13_webview_store(uuid: Uuid) {
+  macos13_store_registry::remove_store(uuid);
+}
+
+#[cfg(target_os = "macos")]
+pub async fn hydrate_macos13_webview_cookies(
+  app: &tauri::AppHandle,
+  webview: &tauri::Webview,
+  uuid: Uuid,
+  register_as_primary: bool,
+) {
+  use objc2::runtime::AnyObject;
+  use objc2_foundation::{
+    ns_string, NSDate, NSHTTPCookie, NSHTTPCookieDomain, NSHTTPCookieExpires, NSHTTPCookieName,
+    NSHTTPCookiePath, NSHTTPCookiePropertyKey, NSHTTPCookieSameSiteLax,
+    NSHTTPCookieSameSitePolicy, NSHTTPCookieSameSiteStrict, NSHTTPCookieSecure,
+    NSHTTPCookieValue, NSMutableDictionary, NSString,
+  };
+  use std::panic::{catch_unwind, AssertUnwindSafe};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::sync::{Arc, Mutex};
+  use tauri::Manager as _;
+  if macos_supports_persistent_data_stores() {
+    return;
+  }
+  let specs: Vec<ImportedCookieSpec> = app
+    .path()
+    .app_data_dir()
+    .ok()
+    .map(|app_data_dir| {
+      let now_ms = crate::storage::now_ms();
+      load_macos13_disk_cookies(&app_data_dir, uuid)
+        .into_iter()
+        .filter(|entry| {
+          is_valid_macos_cookie_field(&entry.spec.name, false)
+            && is_valid_macos_cookie_field(&entry.spec.domain, false)
+            && is_valid_macos_cookie_field(&entry.spec.value, true)
+            && is_valid_macos_cookie_field(&entry.spec.path, true)
+        })
+        .map(|entry| {
+          let mut spec = entry.spec;
+          if let Some(exp) = entry.expires_at_ms {
+            spec.max_age_secs =
+              Some(((exp.saturating_sub(now_ms)) / 1000).clamp(1, 365 * 86_400) as i64);
+          }
+          spec
+        })
+        .collect()
+    })
+    .unwrap_or_default();
+
+  let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+  let tx_slot = Arc::new(Mutex::new(Some(tx)));
+  let tx_slot_main = Arc::clone(&tx_slot);
+  let _ = webview.with_webview(move |platform_wv| unsafe {
+    let raw = platform_wv.inner();
+    if raw.is_null() {
+      if let Some(sender) = tx_slot_main.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = sender.send(());
+      }
+      return;
+    }
+    let wk: &objc2_web_kit::WKWebView = &*raw.cast();
+    let store = wk.configuration().websiteDataStore();
+    if register_as_primary {
+      macos13_store_registry::register_store(uuid, store.clone());
+    }
+    if specs.is_empty() {
+      if let Some(sender) = tx_slot_main.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = sender.send(());
+      }
+      return;
+    }
+    let cookie_store = store.httpCookieStore();
+    let mut ns_cookies = Vec::with_capacity(specs.len());
+    for spec in &specs {
+      let name = NSString::from_str(&spec.name);
+      let value = NSString::from_str(&spec.value);
+      let path = NSString::from_str(&spec.path);
+      let domain = NSString::from_str(&spec.domain);
+      let props: objc2::rc::Retained<NSMutableDictionary<NSHTTPCookiePropertyKey, AnyObject>> =
+        NSMutableDictionary::from_slices(
+          &[
+            NSHTTPCookieName,
+            NSHTTPCookieValue,
+            NSHTTPCookiePath,
+            NSHTTPCookieDomain,
+          ],
+          &[&*name, &*value, &*path, &*domain],
+        );
+      let ttl = spec
+        .max_age_secs
+        .unwrap_or(SESSION_COOKIE_FALLBACK_MAX_AGE_SECS)
+        .clamp(60, 365 * 86_400);
+      let expires_date = NSDate::dateWithTimeIntervalSinceNow(ttl as f64);
+      props.insert(NSHTTPCookieExpires, &*expires_date);
+      if spec.secure {
+        props.insert(NSHTTPCookieSecure, ns_string!("TRUE"));
+      }
+      if spec.http_only {
+        props.insert(ns_string!("HttpOnly"), ns_string!("TRUE"));
+      }
+      if let Some(ss) = spec.same_site.as_deref() {
+        match ss {
+          "lax" => props.insert(NSHTTPCookieSameSitePolicy, NSHTTPCookieSameSiteLax),
+          "strict" => props.insert(NSHTTPCookieSameSitePolicy, NSHTTPCookieSameSiteStrict),
+          _ => {}
+        }
+      }
+      if let Some(ck) = catch_unwind(AssertUnwindSafe(|| NSHTTPCookie::cookieWithProperties(&props)))
+        .ok()
+        .flatten()
+      {
+        ns_cookies.push(ck);
+      }
+    }
+    let total = ns_cookies.len();
+    if total == 0 {
+      if let Some(sender) = tx_slot_main.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = sender.send(());
+      }
+      return;
+    }
+    let remaining = Arc::new(AtomicUsize::new(total));
+    for ck in &ns_cookies {
+      let rem = Arc::clone(&remaining);
+      let snd = Arc::clone(&tx_slot_main);
+      let cb = block2::RcBlock::new(move || {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+          if rem.fetch_sub(1, Ordering::AcqRel) == 1 {
+            if let Some(sender) = snd.lock().unwrap_or_else(|e| e.into_inner()).take() {
+              let _ = sender.send(());
+            }
+          }
+        }));
+      });
+      cookie_store.setCookie_completionHandler(ck, Some(&cb));
+    }
+  });
+  let _ = rx.await;
 }
 
 #[cfg(desktop)]
@@ -2163,19 +2646,28 @@ pub fn verify_desktop_profile_binding(
         }
         let wk: &objc2_web_kit::WKWebView = &*raw.cast();
         let store = wk.configuration().websiteDataStore();
-        let check = match store.identifier() {
-          Some(ns_uuid) => {
-            let actual = ns_uuid.UUIDString().to_string();
-            let expected = expected_uuid.hyphenated().to_string();
-            if actual.eq_ignore_ascii_case(&expected) {
-              Ok(())
-            } else {
-              Err(format!(
-                "WKWebsiteDataStore 标识不匹配（期望 {expected}，实际 {actual}）"
-              ))
+        let check = if macos_supports_persistent_data_stores() {
+          match store.identifier() {
+            Some(ns_uuid) => {
+              let actual = ns_uuid.UUIDString().to_string();
+              let expected = expected_uuid.hyphenated().to_string();
+              if actual.eq_ignore_ascii_case(&expected) {
+                Ok(())
+              } else {
+                Err(format!(
+                  "WKWebsiteDataStore 标识不匹配（期望 {expected}，实际 {actual}）"
+                ))
+              }
             }
+            None => Err("WKWebsiteDataStore 未绑定独立 UUID（落入默认资料），已阻止加载".to_string()),
           }
-          None => Err("WKWebsiteDataStore 未绑定独立 UUID（落入默认资料），已阻止加载".to_string()),
+        } else {
+          let is_persistent: objc2::runtime::Bool = objc2::msg_send![&*store, isPersistent];
+          if is_persistent.as_bool() {
+            Err("macOS 13 资料隔离校验失败：落入持久化默认存储，已阻止加载".to_string())
+          } else {
+            Ok(())
+          }
         };
         let _ = tx.send(check);
       });
@@ -2528,6 +3020,7 @@ pub fn summarize_cookie_expiry(cookies: &[CookieMeta], now_ms: u64) -> CookieExp
     .unwrap_or_default()
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn is_valid_macos_cookie_field(val: &str, allow_empty: bool) -> bool {
   if !allow_empty && val.is_empty() {
     return false;
@@ -2624,7 +3117,6 @@ pub async fn read_macos_cookies_for_url(
   uuid: Uuid,
   url: url::Url,
 ) -> Result<(String, CookieExpirySummary), String> {
-  use objc2::runtime::Bool;
   use objc2::{AnyThread, MainThreadMarker};
   use objc2_foundation::{NSArray, NSHTTPCookie, NSString, NSUUID};
   use objc2_web_kit::WKWebsiteDataStore;
@@ -2632,10 +3124,13 @@ pub async fn read_macos_cookies_for_url(
   use std::ptr::NonNull;
   use std::sync::atomic::{AtomicU64, Ordering};
   use std::sync::{Arc, Mutex};
+  use tauri::Manager as _;
 
   let _cookie_guard = macos_cookie_op_lock().lock().await;
   let host = url.host_str().ok_or_else(|| "服务域名无效".to_string())?.to_owned();
   let path = url.path().to_owned();
+  let app_data_dir_opt = app.path().app_data_dir().ok();
+  let app_data_dir_cb = app_data_dir_opt.clone();
   let (sender, receiver) = tokio::sync::oneshot::channel();
   let sender_slot = Arc::new(Mutex::new(Some(sender)));
   let pin_id = Arc::new(AtomicU64::new(0));
@@ -2646,30 +3141,33 @@ pub async fn read_macos_cookies_for_url(
 
   app
     .run_on_main_thread(move || {
-      let identifier = NSString::from_str(&uuid.to_string());
-      let Some(identifier) = NSUUID::initWithUUIDString(NSUUID::alloc(), &identifier) else {
-        if let Some(tx) = sender_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
-          let _ = tx.send(Err("账号资料标识无效".to_string()));
-        }
-        return;
-      };
       let Some(main_thread) = MainThreadMarker::new() else {
         if let Some(tx) = sender_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
           let _ = tx.send(Err("读取账号 Cookie 失败".to_string()));
         }
         return;
       };
-      let cls = objc2::class!(WKWebsiteDataStore);
-      let responds: Bool = unsafe {
-        objc2::msg_send![cls, respondsToSelector: objc2::sel!(dataStoreForIdentifier:)]
-      };
-      if !responds.as_bool() {
+      let store = if macos_supports_persistent_data_stores() {
+        let identifier = NSString::from_str(&uuid.to_string());
+        let Some(identifier) = NSUUID::initWithUUIDString(NSUUID::alloc(), &identifier) else {
+          if let Some(tx) = sender_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.send(Err("账号资料标识无效".to_string()));
+          }
+          return;
+        };
+        unsafe { WKWebsiteDataStore::dataStoreForIdentifier(&identifier, main_thread) }
+      } else if let Some(live_store) = macos13_store_registry::get_store(uuid) {
+        live_store
+      } else {
+        let res = match app_data_dir_cb.as_deref() {
+          Some(dir) => build_url_cookies_from_macos13_disk(dir, uuid, &host, &path),
+          None => (String::new(), CookieExpirySummary::default()),
+        };
         if let Some(tx) = sender_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
-          let _ = tx.send(Err("当前 macOS 版本不支持独立 Cookie 存储".to_string()));
+          let _ = tx.send(Ok(res));
         }
         return;
-      }
-      let store = unsafe { WKWebsiteDataStore::dataStoreForIdentifier(&identifier, main_thread) };
+      };
       let cookie_store = unsafe { store.httpCookieStore() };
       let store_pin = macos_store_pins::pin_read_store(store);
       pin_id_main.store(store_pin, Ordering::SeqCst);
@@ -2678,9 +3176,15 @@ pub async fn read_macos_cookies_for_url(
       let callback = block2::RcBlock::new(move |cookies: NonNull<NSArray<NSHTTPCookie>>| {
         let outcome = catch_unwind(AssertUnwindSafe(|| {
           let now_ms = crate::storage::now_ms();
+          let all_cookies = unsafe { cookies.as_ref() }.to_vec();
+          if !macos_supports_persistent_data_stores() {
+            if let Some(dir) = app_data_dir_cb.as_deref() {
+              snapshot_ns_cookies_to_macos13_disk(dir, uuid, &all_cookies);
+            }
+          }
           let mut pairs = Vec::new();
           let mut metas = Vec::new();
-          for cookie in unsafe { cookies.as_ref() }.to_vec() {
+          for cookie in all_cookies {
             let domain = cookie.domain().to_string().to_ascii_lowercase();
             let domain_matches = match domain.strip_prefix('.') {
               Some(domain) => host == domain
@@ -2750,7 +3254,7 @@ pub async fn write_macos_cookies_to_store(
   specs: &[ImportedCookieSpec],
   clear_hosts: &[String],
 ) -> Result<(), String> {
-  use objc2::runtime::{AnyObject, Bool};
+  use objc2::runtime::AnyObject;
   use objc2::{AnyThread, MainThreadMarker};
   use objc2_foundation::{
     ns_string, NSArray, NSDate, NSHTTPCookie, NSHTTPCookieDomain, NSHTTPCookieExpires,
@@ -2763,6 +3267,7 @@ pub async fn write_macos_cookies_to_store(
   use std::ptr::NonNull;
   use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
   use std::sync::{Arc, Mutex};
+  use tauri::Manager as _;
 
   if specs.is_empty() {
     return Ok(());
@@ -2786,6 +3291,11 @@ pub async fn write_macos_cookies_to_store(
     .map(|h| h.trim().trim_start_matches('.').to_ascii_lowercase())
     .filter(|h| !h.is_empty())
     .collect();
+  if !macos_supports_persistent_data_stores() {
+    if let Ok(app_data_dir) = app.path().app_data_dir() {
+      merge_macos13_disk_cookies(&app_data_dir, uuid, &specs_owned, &clear_hosts_owned);
+    }
+  }
   let (sender, receiver) = tokio::sync::oneshot::channel();
   let sender_slot = Arc::new(Mutex::new(Some(sender)));
   let batch_pin_id = Arc::new(AtomicU64::new(0));
@@ -2834,30 +3344,29 @@ pub async fn write_macos_cookies_to_store(
 
   app
     .run_on_main_thread(move || {
-      let identifier = NSString::from_str(&uuid.to_string());
-      let Some(identifier) = NSUUID::initWithUUIDString(NSUUID::alloc(), &identifier) else {
-        if let Some(tx) = sender_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
-          let _ = tx.send(Err("账号资料标识无效".to_string()));
-        }
-        return;
-      };
       let Some(main_thread) = MainThreadMarker::new() else {
         if let Some(tx) = sender_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
           let _ = tx.send(Err("写入账号 Cookie 失败".to_string()));
         }
         return;
       };
-      let cls = objc2::class!(WKWebsiteDataStore);
-      let responds: Bool = unsafe {
-        objc2::msg_send![cls, respondsToSelector: objc2::sel!(dataStoreForIdentifier:)]
-      };
-      if !responds.as_bool() {
+      let store = if macos_supports_persistent_data_stores() {
+        let identifier = NSString::from_str(&uuid.to_string());
+        let Some(identifier) = NSUUID::initWithUUIDString(NSUUID::alloc(), &identifier) else {
+          if let Some(tx) = sender_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.send(Err("账号资料标识无效".to_string()));
+          }
+          return;
+        };
+        unsafe { WKWebsiteDataStore::dataStoreForIdentifier(&identifier, main_thread) }
+      } else if let Some(live_store) = macos13_store_registry::get_store(uuid) {
+        live_store
+      } else {
         if let Some(tx) = sender_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
-          let _ = tx.send(Err("当前 macOS 版本不支持独立 Cookie 存储".to_string()));
+          let _ = tx.send(Ok(()));
         }
         return;
-      }
-      let store = unsafe { WKWebsiteDataStore::dataStoreForIdentifier(&identifier, main_thread) };
+      };
       let cookie_store = unsafe { store.httpCookieStore() };
 
       let mut ns_cookies = Vec::with_capacity(specs_owned.len());
@@ -3031,7 +3540,6 @@ pub async fn read_macos_cookie_specs_for_hosts(
   uuid: Uuid,
   allowed_hosts: Vec<String>,
 ) -> Result<Vec<ImportedCookieSpec>, String> {
-  use objc2::runtime::Bool;
   use objc2::{AnyThread, MainThreadMarker};
   use objc2_foundation::{NSArray, NSHTTPCookie, NSString, NSUUID};
   use objc2_web_kit::WKWebsiteDataStore;
@@ -3039,8 +3547,10 @@ pub async fn read_macos_cookie_specs_for_hosts(
   use std::ptr::NonNull;
   use std::sync::atomic::{AtomicU64, Ordering};
   use std::sync::{Arc, Mutex};
+  use tauri::Manager as _;
 
   let _cookie_guard = macos_cookie_op_lock().lock().await;
+  let app_data_dir_cb = app.path().app_data_dir().ok();
   let (sender, receiver) = tokio::sync::oneshot::channel();
   let sender_slot = Arc::new(Mutex::new(Some(sender)));
   let pin_id = Arc::new(AtomicU64::new(0));
@@ -3051,30 +3561,33 @@ pub async fn read_macos_cookie_specs_for_hosts(
 
   app
     .run_on_main_thread(move || {
-      let identifier = NSString::from_str(&uuid.to_string());
-      let Some(identifier) = NSUUID::initWithUUIDString(NSUUID::alloc(), &identifier) else {
-        if let Some(tx) = sender_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
-          let _ = tx.send(Err("账号资料标识无效".to_string()));
-        }
-        return;
-      };
       let Some(main_thread) = MainThreadMarker::new() else {
         if let Some(tx) = sender_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
           let _ = tx.send(Err("读取账号 Cookie 失败".to_string()));
         }
         return;
       };
-      let cls = objc2::class!(WKWebsiteDataStore);
-      let responds: Bool = unsafe {
-        objc2::msg_send![cls, respondsToSelector: objc2::sel!(dataStoreForIdentifier:)]
-      };
-      if !responds.as_bool() {
+      let store = if macos_supports_persistent_data_stores() {
+        let identifier = NSString::from_str(&uuid.to_string());
+        let Some(identifier) = NSUUID::initWithUUIDString(NSUUID::alloc(), &identifier) else {
+          if let Some(tx) = sender_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.send(Err("账号资料标识无效".to_string()));
+          }
+          return;
+        };
+        unsafe { WKWebsiteDataStore::dataStoreForIdentifier(&identifier, main_thread) }
+      } else if let Some(live_store) = macos13_store_registry::get_store(uuid) {
+        live_store
+      } else {
+        let out = match app_data_dir_cb.as_deref() {
+          Some(dir) => build_host_specs_from_macos13_disk(dir, uuid, &allowed_hosts),
+          None => Vec::new(),
+        };
         if let Some(tx) = sender_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
-          let _ = tx.send(Err("当前 macOS 版本不支持独立 Cookie 存储".to_string()));
+          let _ = tx.send(Ok(out));
         }
         return;
-      }
-      let store = unsafe { WKWebsiteDataStore::dataStoreForIdentifier(&identifier, main_thread) };
+      };
       let cookie_store = unsafe { store.httpCookieStore() };
       let store_pin = macos_store_pins::pin_read_store(store);
       pin_id_main.store(store_pin, Ordering::SeqCst);
@@ -3083,8 +3596,14 @@ pub async fn read_macos_cookie_specs_for_hosts(
       let callback = block2::RcBlock::new(move |cookies: NonNull<NSArray<NSHTTPCookie>>| {
         let outcome = catch_unwind(AssertUnwindSafe(|| {
           let now_ms = crate::storage::now_ms();
+          let all_cookies = unsafe { cookies.as_ref() }.to_vec();
+          if !macos_supports_persistent_data_stores() {
+            if let Some(dir) = app_data_dir_cb.as_deref() {
+              snapshot_ns_cookies_to_macos13_disk(dir, uuid, &all_cookies);
+            }
+          }
           let mut out = Vec::new();
-          for cookie in unsafe { cookies.as_ref() }.to_vec() {
+          for cookie in all_cookies {
             let raw_domain = cookie.domain().to_string();
             let domain_norm = raw_domain.trim().trim_start_matches('.').to_ascii_lowercase();
             if domain_norm.is_empty()
@@ -3158,7 +3677,7 @@ pub async fn read_macos_cookie_specs_for_hosts(
   res?
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(desktop)]
 pub async fn write_cookie_clipboard(app: &tauri::AppHandle, header: String) -> Result<(), String> {
   #[cfg(target_os = "macos")]
   use arboard::SetExtApple;
@@ -3172,7 +3691,9 @@ pub async fn write_cookie_clipboard(app: &tauri::AppHandle, header: String) -> R
   app
     .run_on_main_thread(move || {
       let result = arboard::Clipboard::new().and_then(|mut clipboard| {
-        let text = clipboard.set().exclude_from_history();
+        let text = clipboard.set();
+        #[cfg(any(target_os = "macos", windows))]
+        let text = text.exclude_from_history();
         #[cfg(windows)]
         let text = text.exclude_from_cloud().exclude_from_monitoring();
         text.text(header)
@@ -3524,9 +4045,23 @@ fn parse_imported_cookies_inner(
   allow_any_host: bool,
   now_secs: i64,
 ) -> Result<Vec<ImportedCookieSpec>, String> {
-  let trimmed = raw.trim();
+  let mut trimmed = raw.trim();
   if trimmed.is_empty() {
     return Err("请先粘贴要导入的 Cookie 内容".to_string());
+  }
+  if !trimmed.starts_with('[') && !trimmed.starts_with('{') && !trimmed.contains('\n') {
+    let mut search_from = 0usize;
+    while let Some(rel_pos) = trimmed[search_from..].find("----") {
+      let split_at = search_from + rel_pos + 4;
+      let tail = trimmed[split_at..].trim();
+      if (tail.starts_with('{') || tail.starts_with('['))
+        && serde_json::from_str::<serde_json::Value>(tail).is_ok()
+      {
+        trimmed = tail;
+        break;
+      }
+      search_from = split_at;
+    }
   }
 
   let mut out = Vec::new();
@@ -4139,6 +4674,104 @@ pub fn imported_cookie_to_tauri(
   Ok(cookie)
 }
 
+#[cfg(target_os = "linux")]
+pub async fn read_linux_cookie_specs(
+  webview: &tauri::Webview,
+  allowed_hosts: Vec<String>,
+) -> Result<Vec<ImportedCookieSpec>, String> {
+  let wv = webview.clone();
+  let task = tauri::async_runtime::spawn_blocking(move || {
+    let cookies = wv
+      .cookies()
+      .map_err(|_| "读取 Linux WebView Cookie 失败".to_string())?;
+    let now = crate::storage::now_ms();
+    let mut specs = Vec::with_capacity(cookies.len());
+    for cookie in cookies {
+      let name = cookie.name().trim().to_string();
+      if name.is_empty() {
+        continue;
+      }
+      let domain = cookie
+        .domain()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+      let host = domain.trim_start_matches('.');
+      if host.is_empty()
+        || (!allowed_hosts.is_empty()
+          && !allowed_hosts
+            .iter()
+            .any(|allowed| crate::providers::host_matches(host, allowed)))
+      {
+        continue;
+      }
+      let max_age_secs = match cookie.expires_datetime() {
+        None => None,
+        Some(dt) => match unix_secs_i64_to_ms(dt.unix_timestamp()) {
+          Some(exp_ms) if exp_ms > now => {
+            Some(((exp_ms - now) / 1000).clamp(1, 365 * 24 * 3600))
+          }
+          _ => continue,
+        },
+      };
+      let same_site = cookie.same_site().and_then(|ss| match ss {
+        tauri::webview::cookie::SameSite::Lax => Some("lax".to_string()),
+        tauri::webview::cookie::SameSite::Strict => Some("strict".to_string()),
+        tauri::webview::cookie::SameSite::None => Some("none".to_string()),
+      });
+      specs.push(ImportedCookieSpec {
+        name,
+        value: cookie.value().to_string(),
+        domain,
+        path: cookie.path().unwrap_or("/").to_string(),
+        secure: cookie.secure().unwrap_or(false),
+        http_only: cookie.http_only().unwrap_or(false),
+        same_site,
+        max_age_secs,
+      });
+    }
+    Ok(specs)
+  });
+  tokio::time::timeout(std::time::Duration::from_secs(12), task)
+    .await
+    .map_err(|_| "读取 Linux WebView Cookie 超时".to_string())?
+    .map_err(|_| "读取 Linux WebView Cookie 中断".to_string())?
+}
+
+#[cfg(target_os = "linux")]
+pub async fn write_linux_cookie_specs(
+  webview: &tauri::Webview,
+  specs: &[ImportedCookieSpec],
+  clear_hosts: &[String],
+) -> Result<(), String> {
+  let tauri_cookies = specs
+    .iter()
+    .map(imported_cookie_to_tauri)
+    .collect::<Result<Vec<_>, _>>()?;
+  if !clear_hosts.is_empty() {
+    if let Ok(existing_cookies) = webview.cookies() {
+      for old in existing_cookies {
+        if let Some(dom) = old.domain() {
+          let clean_dom = dom.trim_start_matches('.').to_ascii_lowercase();
+          let matched = clear_hosts.iter().any(|h| {
+            let ch = h.trim().trim_start_matches('.').to_ascii_lowercase();
+            !ch.is_empty() && (clean_dom == ch || clean_dom.ends_with(&format!(".{ch}")))
+          });
+          if matched {
+            let _ = webview.delete_cookie(old);
+          }
+        }
+      }
+    }
+  }
+  for cookie in tauri_cookies {
+    webview
+      .set_cookie(cookie)
+      .map_err(|err| format!("写入 Cookie 失败: {err}"))?;
+  }
+  Ok(())
+}
+
 #[cfg(windows)]
 pub async fn write_windows_cookie_specs(
   webview: &tauri::Webview,
@@ -4440,7 +5073,7 @@ pub async fn delete_desktop_profile(
 
   #[cfg(target_os = "macos")]
   {
-    let _ = app_data_dir;
+    let macos13_cookie_file = macos13_cookie_file_path(app_data_dir, parsed);
     let _cookie_guard = macos_cookie_op_lock().lock().await;
     let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
     let uuid_formatted = parsed.hyphenated().to_string();
@@ -4453,6 +5086,19 @@ pub async fn delete_desktop_profile(
         use objc2_foundation::{NSError, NSString, NSUUID};
         use objc2_web_kit::WKWebsiteDataStore;
         use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        let cls = objc2::class!(WKWebsiteDataStore);
+        let responds: Bool = unsafe {
+          objc2::msg_send![cls, respondsToSelector: objc2::sel!(removeDataStoreForIdentifier:completionHandler:)]
+        };
+        if !responds.as_bool() {
+          macos13_store_registry::remove_store(parsed);
+          let _ = std::fs::remove_file(&macos13_cookie_file);
+          if let Some(sender) = tx_cell.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = sender.send(Ok(()));
+          }
+          return;
+        }
 
         let ns_str = NSString::from_str(&uuid_formatted);
         let Some(ns_uuid) = NSUUID::initWithUUIDString(NSUUID::alloc(), &ns_str) else {
@@ -4468,17 +5114,6 @@ pub async fn delete_desktop_profile(
           }
           return;
         };
-
-        let cls = objc2::class!(WKWebsiteDataStore);
-        let responds: Bool = unsafe {
-          objc2::msg_send![cls, respondsToSelector: objc2::sel!(removeDataStoreForIdentifier:completionHandler:)]
-        };
-        if !responds.as_bool() {
-          if let Some(sender) = tx_cell.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = sender.send(Ok(()));
-          }
-          return;
-        }
 
         let tx_inner = tx_cell.clone();
         let block = block2::RcBlock::new(move |err: *mut NSError| {
@@ -5237,6 +5872,7 @@ pub fn windows_manager_sw_flag_path(base_dir: &std::path::Path) -> std::path::Pa
 }
 
 #[cfg(windows)]
+#[allow(dead_code)]
 pub fn windows_os_build_number() -> Option<u32> {
   use windows::core::HSTRING;
   use windows::Win32::Foundation::ERROR_SUCCESS;
@@ -5336,7 +5972,6 @@ pub fn attach_windows_manager_recovery(
       COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
       COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED,
       COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
-      COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
     };
     use webview2_com::ProcessFailedEventHandler;
 
@@ -5352,7 +5987,7 @@ pub fn attach_windows_manager_recovery(
       let handler = ProcessFailedEventHandler::create(Box::new(move |view, args| {
         let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND(-1);
         if let Some(a) = args {
-          let _ = unsafe { a.ProcessFailedKind(&mut kind) };
+          let _ = a.ProcessFailedKind(&mut kind);
         }
         let is_fatal_render_or_gpu = kind
           == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
@@ -5371,9 +6006,7 @@ pub fn attach_windows_manager_recovery(
             }
           } else if reload_count_cb.fetch_add(1, Ordering::SeqCst) < 3 {
             if let Some(v) = view {
-              unsafe {
-                let _ = v.Reload();
-              }
+              let _ = v.Reload();
             }
           }
         }
@@ -5537,6 +6170,35 @@ pub fn reveal_path_in_file_manager(path: &Path) -> Result<(), String> {
   }
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpPurityReport {
+  pub ip: String,
+  pub score: u8,
+  pub level: String,
+  pub ip_type: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub is_native: Option<bool>,
+  pub is_proxy: bool,
+  pub is_vpn: bool,
+  pub is_tor: bool,
+  pub is_datacenter: bool,
+  pub is_mobile: bool,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub fraud_score: Option<u8>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub asn: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub org: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub isp: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub country_code: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub location: Option<String>,
+  pub sources: Vec<String>,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyTestResult {
@@ -5551,7 +6213,22 @@ pub struct ProxyTestResult {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub exit_location: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
+  pub exit_purity: Option<IpPurityReport>,
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub route_label: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub relay_label: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub relay_ip: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub relay_location: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub landing_label: Option<String>,
+}
+
+#[allow(deprecated)]
+pub fn default_rustls_crypto_provider() -> rustls::crypto::CryptoProvider {
+  rustls::crypto::ring::default_provider()
 }
 
 pub fn new_reqwest_client_builder_with_alpn(alpn_http1_only: bool) -> reqwest::ClientBuilder {
@@ -5559,7 +6236,7 @@ pub fn new_reqwest_client_builder_with_alpn(alpn_http1_only: bool) -> reqwest::C
   static TLS_CFG_H1: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
   static TLS_CFG_H2: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
   let build_cfg = |http1_only: bool| -> Arc<rustls::ClientConfig> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = default_rustls_crypto_provider().install_default();
     let mut root_store = rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -5569,7 +6246,7 @@ pub fn new_reqwest_client_builder_with_alpn(alpn_http1_only: bool) -> reqwest::C
       }
     }
     let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-      rustls::crypto::ring::default_provider(),
+      default_rustls_crypto_provider(),
     ))
     .with_safe_default_protocol_versions()
     .expect("valid default TLS versions")
@@ -5628,7 +6305,7 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAllCertsVerifier {
   }
 
   fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-    rustls::crypto::ring::default_provider()
+    default_rustls_crypto_provider()
       .signature_verification_algorithms
       .supported_schemes()
   }
@@ -5638,9 +6315,9 @@ pub fn new_reqwest_client_builder_insecure_http1() -> reqwest::ClientBuilder {
   use std::sync::{Arc, OnceLock};
   static TLS_CFG_INSECURE_H1: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
   let cfg = TLS_CFG_INSECURE_H1.get_or_init(|| {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = default_rustls_crypto_provider().install_default();
     let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-      rustls::crypto::ring::default_provider(),
+      default_rustls_crypto_provider(),
     ))
     .with_safe_default_protocol_versions()
     .expect("valid default TLS versions")
@@ -5859,7 +6536,7 @@ pub async fn test_account_proxy(target_url: &str, raw_proxy: &str) -> Result<Pro
     let proxy = reqwest::Proxy::all(effective.as_str())
       .map_err(|e| format!("构造代理客户端失败: {e}"))?;
     effective_proxy_url = Some(effective);
-    builder = builder.proxy(proxy);
+    builder = builder.no_proxy().proxy(proxy);
   }
 
   let client = builder
@@ -5942,7 +6619,12 @@ where
         message: format!("{err_prefix}（{reason}，耗时 {cold_ms} ms）"),
         exit_ip: None,
         exit_location: None,
+        exit_purity: None,
         route_label: None,
+        relay_label: None,
+        relay_ip: None,
+        relay_location: None,
+        landing_label: None,
       });
     }
   };
@@ -5971,7 +6653,12 @@ where
       message: format!("{err_prefix} · {reason}（耗时 {cold_ms} ms）"),
       exit_ip: None,
       exit_location: None,
+      exit_purity: None,
       route_label: None,
+      relay_label: None,
+      relay_ip: None,
+      relay_location: None,
+      landing_label: None,
     });
   }
 
@@ -5999,7 +6686,12 @@ where
         ),
         exit_ip: None,
         exit_location: None,
+        exit_purity: None,
         route_label: None,
+        relay_label: None,
+        relay_ip: None,
+        relay_location: None,
+        landing_label: None,
       });
     }
   }
@@ -6014,7 +6706,12 @@ where
     message: format!("{prefix} · {target_host} · 首连 {latency_ms}ms (HTTP {code})"),
     exit_ip: None,
     exit_location: None,
+    exit_purity: None,
     route_label: None,
+    relay_label: None,
+    relay_ip: None,
+    relay_location: None,
+    landing_label: None,
   })
 }
 
@@ -6056,7 +6753,12 @@ async fn probe_generate_204(
           message: format!("{err_prefix}（{reason}，耗时 {elapsed_ms} ms）"),
           exit_ip: None,
           exit_location: None,
+          exit_purity: None,
           route_label: None,
+          relay_label: None,
+          relay_ip: None,
+          relay_location: None,
+          landing_label: None,
         },
         should_fallback,
       );
@@ -6077,7 +6779,12 @@ async fn probe_generate_204(
         message: format!("{err_prefix} · {reason}（耗时 {elapsed_ms} ms）"),
         exit_ip: None,
         exit_location: None,
+        exit_purity: None,
         route_label: None,
+        relay_label: None,
+        relay_ip: None,
+        relay_location: None,
+        landing_label: None,
       },
       should_fallback,
     );
@@ -6112,7 +6819,12 @@ async fn probe_generate_204(
       message: format!("{prefix} · 延迟 {latency_ms}ms (HTTP {code})"),
       exit_ip: None,
       exit_location: None,
+      exit_purity: None,
       route_label: None,
+      relay_label: None,
+      relay_ip: None,
+      relay_location: None,
+      landing_label: None,
     },
     false,
   )
@@ -6136,7 +6848,7 @@ pub async fn test_proxy_node_latency(raw_proxy: &str) -> Result<ProxyTestResult,
     let proxy = reqwest::Proxy::all(effective.as_str())
       .map_err(|e| format!("构造代理客户端失败: {e}"))?;
     effective_proxy_url = Some(effective);
-    builder = builder.proxy(proxy);
+    builder = builder.no_proxy().proxy(proxy);
   }
 
   let client = builder
@@ -6183,7 +6895,7 @@ pub async fn test_proxy_node_for_target(
     let proxy = reqwest::Proxy::all(effective.as_str())
       .map_err(|e| format!("构造代理客户端失败: {e}"))?;
     effective_proxy_url = Some(effective);
-    builder = builder.proxy(proxy);
+    builder = builder.no_proxy().proxy(proxy);
   }
 
   let client = builder
@@ -6217,7 +6929,12 @@ pub async fn test_proxy_node_for_target(
         message: format!("目标站不可达（{reason}，耗时 {elapsed_ms} ms）"),
         exit_ip: None,
         exit_location: None,
+        exit_purity: None,
         route_label: None,
+        relay_label: None,
+        relay_ip: None,
+        relay_location: None,
+        landing_label: None,
       });
     }
   };
@@ -6262,7 +6979,12 @@ pub async fn test_proxy_node_for_target(
       message: format!("代理鉴权失败 (HTTP {code})"),
       exit_ip: None,
       exit_location: None,
+      exit_purity: None,
       route_label: None,
+      relay_label: None,
+      relay_ip: None,
+      relay_location: None,
+      landing_label: None,
     });
   }
   if cf_challenge || matches!(code, 403 | 429 | 451) || blocked_by_body {
@@ -6275,7 +6997,12 @@ pub async fn test_proxy_node_for_target(
       message: format!("被目标站拦截/地区受限 (HTTP {code})"),
       exit_ip: None,
       exit_location: None,
+      exit_purity: None,
       route_label: None,
+      relay_label: None,
+      relay_ip: None,
+      relay_location: None,
+      landing_label: None,
     });
   }
   if code >= 500 {
@@ -6288,7 +7015,12 @@ pub async fn test_proxy_node_for_target(
       message: format!("目标站/网关异常 (HTTP {code})"),
       exit_ip: None,
       exit_location: None,
+      exit_purity: None,
       route_label: None,
+      relay_label: None,
+      relay_ip: None,
+      relay_location: None,
+      landing_label: None,
     });
   }
   if code < 400 || code == 401 {
@@ -6319,7 +7051,12 @@ pub async fn test_proxy_node_for_target(
       message: format!("目标站可达 · 延迟 {final_latency_ms}ms (HTTP {code})"),
       exit_ip: None,
       exit_location: None,
+      exit_purity: None,
       route_label: None,
+      relay_label: None,
+      relay_ip: None,
+      relay_location: None,
+      landing_label: None,
     });
   }
   Ok(ProxyTestResult {
@@ -6331,7 +7068,12 @@ pub async fn test_proxy_node_for_target(
     message: format!("目标站响应异常 (HTTP {code})"),
     exit_ip: None,
     exit_location: None,
+    exit_purity: None,
     route_label: None,
+    relay_label: None,
+    relay_ip: None,
+    relay_location: None,
+    landing_label: None,
   })
 }
 
@@ -6344,33 +7086,110 @@ fn parse_valid_exit_ip(raw: &str) -> Option<String> {
   }
 }
 
-fn format_exit_location(country: &str, city: &str) -> Option<String> {
+fn format_exit_location_with_region(country: &str, city: &str, region: &str) -> Option<String> {
   let c = country.trim();
   let t = city.trim();
-  match (c.is_empty(), t.is_empty()) {
-    (false, false) => Some(format!("{c} · {t}")),
+  let r = region.trim();
+  let sub = if !t.is_empty() { t } else { r };
+  match (c.is_empty(), sub.is_empty()) {
+    (false, false) => Some(format!("{c} · {sub}")),
     (false, true) => Some(c.to_string()),
-    (true, false) => Some(t.to_string()),
+    (true, false) => Some(sub.to_string()),
     (true, true) => None,
   }
 }
 
+fn location_has_city(loc: &str) -> bool {
+  loc
+    .split_once(" · ")
+    .is_some_and(|(country, city)| !country.trim().is_empty() && !city.trim().is_empty())
+}
+
+const EXIT_IP_GEO_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+const EXIT_IP_GEO_CACHE_MAX: usize = 256;
+
+fn exit_ip_geo_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>> {
+  static CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>,
+  > = std::sync::OnceLock::new();
+  CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn lookup_cached_exit_ip_geo(ip: &str) -> Option<String> {
+  let now = std::time::Instant::now();
+  let mut guard = exit_ip_geo_cache().lock().ok()?;
+  if let Some((loc, ts)) = guard.get(ip) {
+    if now.duration_since(*ts) <= EXIT_IP_GEO_CACHE_TTL {
+      return Some(loc.clone());
+    }
+    guard.remove(ip);
+  }
+  None
+}
+
+fn cache_exit_ip_geo(ip: &str, loc: &str) {
+  let clean_ip = ip.trim();
+  let clean_loc = loc.trim();
+  if clean_ip.is_empty() || clean_loc.is_empty() {
+    return;
+  }
+  let Ok(mut guard) = exit_ip_geo_cache().lock() else {
+    return;
+  };
+  let now = std::time::Instant::now();
+  if let Some((existing_loc, existing_ts)) = guard.get(clean_ip) {
+    let alive = now.duration_since(*existing_ts) <= EXIT_IP_GEO_CACHE_TTL;
+    if alive && location_has_city(existing_loc) && !location_has_city(clean_loc) {
+      return;
+    }
+  }
+  if guard.len() >= EXIT_IP_GEO_CACHE_MAX && !guard.contains_key(clean_ip) {
+    guard.retain(|_, (_, ts)| now.duration_since(*ts) <= EXIT_IP_GEO_CACHE_TTL);
+    if guard.len() >= EXIT_IP_GEO_CACHE_MAX {
+      if let Some(oldest_key) = guard
+        .iter()
+        .min_by_key(|(_, (_, ts))| *ts)
+        .map(|(k, _)| k.clone())
+      {
+        guard.remove(&oldest_key);
+      }
+    }
+  }
+  guard.insert(clean_ip.to_string(), (clean_loc.to_string(), now));
+}
+
 pub async fn probe_proxy_exit_ip(raw_proxy: &str) -> Option<(String, Option<String>)> {
+  probe_proxy_exit_ip_inner(raw_proxy, false).await
+}
+
+pub async fn probe_proxy_exit_ip_direct(raw_proxy: &str) -> Option<(String, Option<String>)> {
+  probe_proxy_exit_ip_inner(raw_proxy, true).await
+}
+
+async fn probe_proxy_exit_ip_inner(
+  raw_proxy: &str,
+  skip_system_proxy: bool,
+) -> Option<(String, Option<String>)> {
   let proxy_opt = parse_account_proxy(raw_proxy).ok()?;
   let mut builder = new_reqwest_client_builder()
     .user_agent("curl/8.7.1")
-    .connect_timeout(std::time::Duration::from_secs(10))
-    .timeout(std::time::Duration::from_secs(12))
+    .connect_timeout(std::time::Duration::from_secs(5))
+    .timeout(std::time::Duration::from_secs(8))
     .redirect(reqwest::redirect::Policy::none());
   if let Some(ref proxy_url) = proxy_opt {
-    let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy_url).ok()?;
+    let effective = if skip_system_proxy {
+      crate::proxy_bridge::resolve_local_http_proxy_direct(proxy_url).ok()?
+    } else {
+      crate::proxy_bridge::resolve_local_http_proxy(proxy_url).ok()?
+    };
     let proxy = reqwest::Proxy::all(effective.as_str()).ok()?;
-    builder = builder.proxy(proxy);
+    builder = builder.no_proxy().proxy(proxy);
   }
   let client = builder.build().ok()?;
 
   let mut set: tokio::task::JoinSet<Option<(String, Option<String>)>> = tokio::task::JoinSet::new();
 
+  // 1) ipinfo.io (city-level)
   {
     let c = client.clone();
     set.spawn(async move {
@@ -6382,10 +7201,73 @@ pub async fn probe_proxy_exit_ip(raw_proxy: &str) -> Option<(String, Option<Stri
       let ip = parse_valid_exit_ip(val.get("ip")?.as_str()?)?;
       let country = val.get("country").and_then(|v| v.as_str()).unwrap_or("");
       let city = val.get("city").and_then(|v| v.as_str()).unwrap_or("");
-      Some((ip, format_exit_location(country, city)))
+      let region = val.get("region").and_then(|v| v.as_str()).unwrap_or("");
+      Some((ip, format_exit_location_with_region(country, city, region)))
     });
   }
 
+  // 2) geojs.io (city-level)
+  {
+    let c = client.clone();
+    set.spawn(async move {
+      let resp = c.get("https://get.geojs.io/v1/ip/geo.json").send().await.ok()?;
+      if !resp.status().is_success() {
+        return None;
+      }
+      let val = resp.json::<serde_json::Value>().await.ok()?;
+      let ip = parse_valid_exit_ip(val.get("ip")?.as_str()?)?;
+      let country = val.get("country_code").and_then(|v| v.as_str()).unwrap_or("");
+      let city = val.get("city").and_then(|v| v.as_str()).unwrap_or("");
+      let region = val.get("region").and_then(|v| v.as_str()).unwrap_or("");
+      Some((ip, format_exit_location_with_region(country, city, region)))
+    });
+  }
+
+  // 3) ip-api.com (city-level, parallel now instead of serial fallback)
+  {
+    let c = client.clone();
+    set.spawn(async move {
+      let resp = c
+        .get("http://ip-api.com/json/?fields=status,query,countryCode,city,regionName")
+        .send()
+        .await
+        .ok()?;
+      if !resp.status().is_success() {
+        return None;
+      }
+      let val = resp.json::<serde_json::Value>().await.ok()?;
+      if val.get("status").and_then(|v| v.as_str()) != Some("success") {
+        return None;
+      }
+      let ip = parse_valid_exit_ip(val.get("query")?.as_str()?)?;
+      let country = val.get("countryCode").and_then(|v| v.as_str()).unwrap_or("");
+      let city = val.get("city").and_then(|v| v.as_str()).unwrap_or("");
+      let region = val.get("regionName").and_then(|v| v.as_str()).unwrap_or("");
+      Some((ip, format_exit_location_with_region(country, city, region)))
+    });
+  }
+
+  // 4) ipwho.is (city-level)
+  {
+    let c = client.clone();
+    set.spawn(async move {
+      let resp = c.get("https://ipwho.is/").send().await.ok()?;
+      if !resp.status().is_success() {
+        return None;
+      }
+      let val = resp.json::<serde_json::Value>().await.ok()?;
+      if val.get("success").and_then(|v| v.as_bool()) == Some(false) {
+        return None;
+      }
+      let ip = parse_valid_exit_ip(val.get("ip")?.as_str()?)?;
+      let country = val.get("country_code").and_then(|v| v.as_str()).unwrap_or("");
+      let city = val.get("city").and_then(|v| v.as_str()).unwrap_or("");
+      let region = val.get("region").and_then(|v| v.as_str()).unwrap_or("");
+      Some((ip, format_exit_location_with_region(country, city, region)))
+    });
+  }
+
+  // 5) Cloudflare trace (country-level fallback)
   {
     let c = client.clone();
     set.spawn(async move {
@@ -6410,6 +7292,7 @@ pub async fn probe_proxy_exit_ip(raw_proxy: &str) -> Option<(String, Option<Stri
     });
   }
 
+  // 6) api.ipify.org (IP-only fallback)
   {
     let c = client.clone();
     set.spawn(async move {
@@ -6423,7 +7306,8 @@ pub async fn probe_proxy_exit_ip(raw_proxy: &str) -> Option<(String, Option<Stri
     });
   }
 
-  let mut fallback_ip: Option<(String, Option<String>)> = None;
+  let mut best_country: Option<(String, String)> = None;
+  let mut fallback_ip: Option<String> = None;
   let mut grace_deadline: Option<tokio::time::Instant> = None;
 
   while !set.is_empty() {
@@ -6438,38 +7322,47 @@ pub async fn probe_proxy_exit_ip(raw_proxy: &str) -> Option<(String, Option<Stri
     let Some(joined) = next_res else {
       break;
     };
-    if let Ok(Some((ip, loc))) = joined {
-      if loc.is_some() {
-        set.abort_all();
-        return Some((ip, loc));
+    if let Ok(Some((ip, raw_loc))) = joined {
+      let mut resolved_loc = raw_loc.filter(|s| !s.trim().is_empty());
+      if !resolved_loc.as_deref().is_some_and(location_has_city) {
+        if let Some(cached) = lookup_cached_exit_ip_geo(&ip) {
+          if location_has_city(&cached) || resolved_loc.is_none() {
+            resolved_loc = Some(cached);
+          }
+        }
       }
-      if fallback_ip.is_none() {
-        fallback_ip = Some((ip, None));
-        grace_deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_millis(800));
+      if let Some(loc) = resolved_loc {
+        cache_exit_ip_geo(&ip, &loc);
+        if location_has_city(&loc) {
+          set.abort_all();
+          return Some((ip, Some(loc)));
+        }
+        if best_country.is_none() {
+          best_country = Some((ip, loc));
+          let target_deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
+          grace_deadline = Some(match grace_deadline {
+            Some(prev) => prev.min(target_deadline),
+            None => target_deadline,
+          });
+        }
+      } else if fallback_ip.is_none() {
+        fallback_ip = Some(ip);
+        if grace_deadline.is_none() {
+          grace_deadline =
+            Some(tokio::time::Instant::now() + std::time::Duration::from_millis(2200));
+        }
       }
     }
   }
   set.abort_all();
-  if fallback_ip.is_some() {
-    return fallback_ip;
+  if let Some((ip, loc)) = best_country {
+    return Some((ip, Some(loc)));
   }
-
-  let resp = client
-    .get("http://ip-api.com/json/?fields=status,query,countryCode,city")
-    .send()
-    .await
-    .ok()?;
-  if !resp.status().is_success() {
-    return None;
-  }
-  let val = resp.json::<serde_json::Value>().await.ok()?;
-  if val.get("status").and_then(|v| v.as_str()) != Some("success") {
-    return None;
-  }
-  let ip = parse_valid_exit_ip(val.get("query")?.as_str()?)?;
-  let country = val.get("countryCode").and_then(|v| v.as_str()).unwrap_or("");
-  let city = val.get("city").and_then(|v| v.as_str()).unwrap_or("");
-  Some((ip, format_exit_location(country, city)))
+  fallback_ip.map(|ip| {
+    let cached = lookup_cached_exit_ip_geo(&ip);
+    (ip, cached)
+  })
 }
 
 #[cfg(windows)]
@@ -7031,4 +7924,489 @@ Set-Cookie: hostonly=2; Expires=Wed, 15-Nov-23 00:13:20 GMT; Path=/";
     assert_eq!(PROXY_LATENCY_PROBE_URLS[1], "http://cp.cloudflare.com/generate_204");
     assert_eq!(PROXY_LATENCY_PROBE_URLS[2], "http://connectivitycheck.gstatic.com/generate_204");
   }
+
+  #[test]
+  fn exit_ip_geo_helpers_and_cache_preserve_city_precision() {
+    assert!(!location_has_city("US"));
+    assert!(location_has_city("US · New York"));
+    assert_eq!(
+      format_exit_location_with_region("US", "New York", "New York").as_deref(),
+      Some("US · New York")
+    );
+    assert_eq!(
+      format_exit_location_with_region("US", "", "California").as_deref(),
+      Some("US · California")
+    );
+    assert_eq!(
+      format_exit_location_with_region("US", "", "").as_deref(),
+      Some("US")
+    );
+
+    let test_ip = "203.0.113.42";
+    cache_exit_ip_geo(test_ip, "US");
+    assert_eq!(lookup_cached_exit_ip_geo(test_ip).as_deref(), Some("US"));
+    cache_exit_ip_geo(test_ip, "US · New York");
+    assert_eq!(
+      lookup_cached_exit_ip_geo(test_ip).as_deref(),
+      Some("US · New York")
+    );
+    // Country-only result must NOT overwrite city-level cached entry
+    cache_exit_ip_geo(test_ip, "US");
+    assert_eq!(
+      lookup_cached_exit_ip_geo(test_ip).as_deref(),
+      Some("US · New York")
+    );
+  }
+
+  #[test]
+  fn ip_purity_scoring_and_rir_native_detection() {
+    assert_eq!(
+      detect_ip_native_from_rir(Some("arin"), Some("US"), Some("US")),
+      Some(true)
+    );
+    assert_eq!(
+      detect_ip_native_from_rir(Some("arin"), Some("HK"), Some("HK")),
+      Some(false)
+    );
+    assert_eq!(
+      detect_ip_native_from_rir(Some("apnic"), Some("HK"), Some("US")),
+      Some(false)
+    );
+    assert_eq!(detect_ip_native_from_rir(None, Some("US"), None), None);
+
+    let (clean_score, clean_lvl) =
+      compute_ip_purity_score(false, false, false, false, Some(true), Some(0));
+    assert_eq!(clean_score, 100);
+    assert_eq!(clean_lvl, "excellent");
+
+    let (dc_score, dc_lvl) =
+      compute_ip_purity_score(false, false, false, true, Some(false), Some(0));
+    assert_eq!(dc_score, 64);
+    assert_eq!(dc_lvl, "medium");
+
+    let (bad_score, bad_lvl) =
+      compute_ip_purity_score(true, true, true, true, Some(false), Some(80));
+    assert!(bad_score < 40);
+    assert_eq!(bad_lvl, "high_risk");
+  }
+}
+
+fn ip_purity_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, IpPurityReport)>>
+{
+  static CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, IpPurityReport)>>,
+  > = std::sync::OnceLock::new();
+  CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn lookup_cached_ip_purity(ip: &str) -> Option<IpPurityReport> {
+  let ttl = std::time::Duration::from_secs(30 * 60);
+  let guard = ip_purity_cache().lock().ok()?;
+  let (ts, report) = guard.get(ip)?;
+  if ts.elapsed() <= ttl {
+    Some(report.clone())
+  } else {
+    None
+  }
+}
+
+fn cache_ip_purity(ip: &str, report: &IpPurityReport) {
+  let ttl = std::time::Duration::from_secs(30 * 60);
+  if let Ok(mut guard) = ip_purity_cache().lock() {
+    if guard.len() > 256 {
+      guard.retain(|_, (ts, _)| ts.elapsed() <= ttl);
+    }
+    guard.insert(ip.to_string(), (std::time::Instant::now(), report.clone()));
+  }
+}
+
+fn rir_contains_country(rir: &str, cc: &str) -> Option<bool> {
+  let r = rir.trim().to_ascii_lowercase();
+  let c = cc.trim().to_ascii_uppercase();
+  if r.is_empty() || c.len() != 2 {
+    return None;
+  }
+  match r.as_str() {
+    "arin" => Some(matches!(
+      c.as_str(),
+      "US" | "CA" | "PR" | "VI" | "GU" | "AS" | "MP" | "BM" | "BS" | "BB" | "JM" | "KY" | "TC" | "VG" | "AG" | "AI" | "DM" | "GD" | "KN" | "LC" | "MS" | "VC" | "TT"
+    )),
+    "apnic" => Some(matches!(
+      c.as_str(),
+      "CN" | "HK" | "MO" | "TW" | "JP" | "KR" | "SG" | "MY" | "TH" | "VN" | "PH" | "ID" | "IN" | "PK" | "BD" | "LK" | "NP" | "AU" | "NZ" | "KH" | "LA" | "MM" | "MN" | "BN" | "FJ" | "PG" | "AF" | "BT" | "MV" | "TL"
+    )),
+    "ripe" | "ripencc" => Some(matches!(
+      c.as_str(),
+      "GB" | "DE" | "FR" | "NL" | "IT" | "ES" | "PT" | "BE" | "CH" | "AT" | "SE" | "NO" | "DK" | "FI" | "IE" | "PL" | "CZ" | "SK" | "HU" | "RO" | "BG" | "GR" | "HR" | "SI" | "EE" | "LV" | "LT" | "LU" | "MT" | "CY" | "IS" | "UA" | "BY" | "MD" | "RS" | "BA" | "ME" | "MK" | "AL" | "TR" | "RU" | "IL" | "AE" | "SA" | "QA" | "KW" | "BH" | "OM" | "JO" | "LB" | "GE" | "AM" | "AZ" | "KZ" | "UZ" | "KG" | "TJ" | "TM" | "IR" | "IQ" | "SY" | "YE"
+    )),
+    "lacnic" => Some(matches!(
+      c.as_str(),
+      "BR" | "AR" | "MX" | "CL" | "CO" | "PE" | "VE" | "EC" | "UY" | "PY" | "BO" | "CR" | "PA" | "GT" | "HN" | "SV" | "NI" | "DO" | "CU" | "HT" | "GY" | "SR" | "BZ" | "AW" | "CW"
+    )),
+    "afrinic" => Some(matches!(
+      c.as_str(),
+      "ZA" | "EG" | "NG" | "KE" | "MA" | "DZ" | "TN" | "GH" | "ET" | "TZ" | "UG" | "CI" | "SN" | "CM" | "AO" | "MZ" | "ZM" | "ZW" | "BW" | "NA" | "MU" | "RW" | "SD" | "LY"
+    )),
+    _ => None,
+  }
+}
+
+pub(crate) fn detect_ip_native_from_rir(
+  rir: Option<&str>,
+  country_code: Option<&str>,
+  alt_country: Option<&str>,
+) -> Option<bool> {
+  let cc = country_code
+    .map(str::trim)
+    .filter(|s| s.len() == 2)
+    .map(|s| s.to_ascii_uppercase());
+  let alt = alt_country
+    .map(str::trim)
+    .filter(|s| s.len() == 2)
+    .map(|s| s.to_ascii_uppercase());
+  if let (Some(ref c1), Some(ref c2)) = (&cc, &alt) {
+    if c1 != c2 {
+      return Some(false);
+    }
+  }
+  let rir_str = rir.map(str::trim).filter(|s| !s.is_empty())?;
+  let primary = cc.as_deref().or(alt.as_deref())?;
+  rir_contains_country(rir_str, primary)
+}
+
+pub(crate) fn compute_ip_purity_score(
+  is_tor: bool,
+  is_proxy: bool,
+  is_vpn: bool,
+  is_datacenter: bool,
+  is_native: Option<bool>,
+  fraud_score: Option<u8>,
+) -> (u8, &'static str) {
+  let mut signal_ded: i32 = 0;
+  if is_tor {
+    signal_ded += 55;
+  }
+  if is_proxy || is_vpn {
+    signal_ded += 35;
+  }
+  if is_datacenter {
+    signal_ded += 28;
+  }
+  if is_native == Some(false) {
+    signal_ded += 8;
+  }
+  let fraud_ded = i32::from(fraud_score.unwrap_or(0)).min(85);
+  let total_ded = signal_ded.max(fraud_ded)
+    + if signal_ded > 0 && fraud_ded > 0 {
+      signal_ded.min(fraud_ded) / 4
+    } else {
+      0
+    };
+  let score = (100 - total_ded).clamp(0, 100) as u8;
+  let level = if score >= 90 {
+    "excellent"
+  } else if score >= 70 {
+    "good"
+  } else if score >= 40 {
+    "medium"
+  } else {
+    "high_risk"
+  };
+  (score, level)
+}
+
+#[derive(Default)]
+struct PuritySignal {
+  source: &'static str,
+  is_proxy: bool,
+  is_vpn: bool,
+  is_tor: bool,
+  is_datacenter: bool,
+  is_mobile: bool,
+  fraud_score: Option<u8>,
+  conn_type: Option<String>,
+  rir: Option<String>,
+  asn: Option<String>,
+  org: Option<String>,
+  isp: Option<String>,
+  country_code: Option<String>,
+  location: Option<String>,
+}
+
+pub async fn probe_ip_purity(raw_ip: &str) -> Option<IpPurityReport> {
+  let ip = parse_valid_exit_ip(raw_ip)?;
+  if let Some(cached) = lookup_cached_ip_purity(&ip) {
+    return Some(cached);
+  }
+  let client = new_reqwest_client_builder()
+    .user_agent("curl/8.7.1")
+    .connect_timeout(std::time::Duration::from_secs(5))
+    .timeout(std::time::Duration::from_secs(7))
+    .redirect(reqwest::redirect::Policy::none())
+    .build()
+    .ok()?;
+
+  let mut set: tokio::task::JoinSet<Option<PuritySignal>> = tokio::task::JoinSet::new();
+
+  // 1) ipquery.io (risk + datacenter + vpn/proxy/tor + risk_score)
+  {
+    let c = client.clone();
+    let target = ip.clone();
+    set.spawn(async move {
+      let url = format!("https://api.ipquery.io/{target}");
+      let resp = c.get(&url).send().await.ok()?;
+      if !resp.status().is_success() {
+        return None;
+      }
+      let v = resp.json::<serde_json::Value>().await.ok()?;
+      let risk = v.get("risk");
+      let isp = v.get("isp");
+      let loc = v.get("location");
+      let cc = loc
+        .and_then(|l| l.get("country_code"))
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+      let city = loc.and_then(|l| l.get("city")).and_then(|x| x.as_str()).unwrap_or("");
+      let state = loc.and_then(|l| l.get("state")).and_then(|x| x.as_str()).unwrap_or("");
+      let location = cc
+        .as_deref()
+        .and_then(|code| format_exit_location_with_region(code, city, state));
+      Some(PuritySignal {
+        source: "ipquery",
+        is_mobile: risk.and_then(|r| r.get("is_mobile")).and_then(|x| x.as_bool()).unwrap_or(false),
+        is_vpn: risk.and_then(|r| r.get("is_vpn")).and_then(|x| x.as_bool()).unwrap_or(false),
+        is_tor: risk.and_then(|r| r.get("is_tor")).and_then(|x| x.as_bool()).unwrap_or(false),
+        is_proxy: risk.and_then(|r| r.get("is_proxy")).and_then(|x| x.as_bool()).unwrap_or(false),
+        is_datacenter: risk.and_then(|r| r.get("is_datacenter")).and_then(|x| x.as_bool()).unwrap_or(false),
+        fraud_score: risk
+          .and_then(|r| r.get("risk_score"))
+          .and_then(|x| x.as_u64())
+          .map(|n| n.min(100) as u8),
+        asn: isp.and_then(|i| i.get("asn")).and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string),
+        org: isp.and_then(|i| i.get("org")).and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string),
+        isp: isp.and_then(|i| i.get("isp")).and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string),
+        country_code: cc,
+        location,
+        ..Default::default()
+      })
+    });
+  }
+
+  // 2) ip-api.com (hosting / proxy / mobile / AS)
+  {
+    let c = client.clone();
+    let target = ip.clone();
+    set.spawn(async move {
+      let url = format!(
+        "http://ip-api.com/json/{target}?fields=status,countryCode,regionName,city,isp,org,as,mobile,proxy,hosting,query"
+      );
+      let resp = c.get(&url).send().await.ok()?;
+      if !resp.status().is_success() {
+        return None;
+      }
+      let v = resp.json::<serde_json::Value>().await.ok()?;
+      if v.get("status").and_then(|x| x.as_str()) != Some("success") {
+        return None;
+      }
+      let cc = v
+        .get("countryCode")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+      let city = v.get("city").and_then(|x| x.as_str()).unwrap_or("");
+      let region = v.get("regionName").and_then(|x| x.as_str()).unwrap_or("");
+      let location = cc
+        .as_deref()
+        .and_then(|code| format_exit_location_with_region(code, city, region));
+      let asn = v
+        .get("as")
+        .and_then(|x| x.as_str())
+        .and_then(|s| s.split_whitespace().next())
+        .filter(|s| s.starts_with("AS"))
+        .map(ToString::to_string);
+      Some(PuritySignal {
+        source: "ip-api",
+        is_mobile: v.get("mobile").and_then(|x| x.as_bool()).unwrap_or(false),
+        is_proxy: v.get("proxy").and_then(|x| x.as_bool()).unwrap_or(false),
+        is_datacenter: v.get("hosting").and_then(|x| x.as_bool()).unwrap_or(false),
+        asn,
+        org: v.get("org").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string),
+        isp: v.get("isp").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string),
+        country_code: cc,
+        location,
+        ..Default::default()
+      })
+    });
+  }
+
+  // 3) ipwho.is (RIR for native vs broadcast + connection type)
+  {
+    let c = client.clone();
+    let target = ip.clone();
+    set.spawn(async move {
+      let url = format!("https://ipwho.is/{target}");
+      let resp = c.get(&url).send().await.ok()?;
+      if !resp.status().is_success() {
+        return None;
+      }
+      let v = resp.json::<serde_json::Value>().await.ok()?;
+      if v.get("success").and_then(|x| x.as_bool()) == Some(false) {
+        return None;
+      }
+      let conn = v.get("connection");
+      let conn_type = conn
+        .and_then(|x| x.get("type"))
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+      let rir = conn
+        .and_then(|x| x.get("rir"))
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+      let asn = conn
+        .and_then(|x| x.get("asn"))
+        .and_then(|x| x.as_u64())
+        .filter(|&n| n > 0)
+        .map(|n| format!("AS{n}"));
+      let cc = v
+        .get("country_code")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+      let city = v.get("city").and_then(|x| x.as_str()).unwrap_or("");
+      let region = v.get("region").and_then(|x| x.as_str()).unwrap_or("");
+      let location = cc
+        .as_deref()
+        .and_then(|code| format_exit_location_with_region(code, city, region));
+      Some(PuritySignal {
+        source: "ipwho.is",
+        is_datacenter: conn_type.as_deref() == Some("hosting"),
+        conn_type,
+        rir,
+        asn,
+        org: conn.and_then(|x| x.get("org")).and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string),
+        isp: conn.and_then(|x| x.get("isp")).and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string),
+        country_code: cc,
+        location,
+        ..Default::default()
+      })
+    });
+  }
+
+  let mut signals: Vec<PuritySignal> = Vec::new();
+  let mut grace_deadline: Option<tokio::time::Instant> = None;
+
+  while !set.is_empty() {
+    let next = if let Some(dl) = grace_deadline {
+      match tokio::time::timeout_at(dl, set.join_next()).await {
+        Ok(item) => item,
+        Err(_) => break,
+      }
+    } else {
+      set.join_next().await
+    };
+    let Some(joined) = next else {
+      break;
+    };
+    if let Ok(Some(sig)) = joined {
+      signals.push(sig);
+      if grace_deadline.is_none() {
+        grace_deadline =
+          Some(tokio::time::Instant::now() + std::time::Duration::from_millis(2200));
+      }
+      if signals.len() >= 3 {
+        break;
+      }
+    }
+  }
+  set.abort_all();
+
+  if signals.is_empty() {
+    return None;
+  }
+
+  let is_proxy = signals.iter().any(|s| s.is_proxy);
+  let is_vpn = signals.iter().any(|s| s.is_vpn);
+  let is_tor = signals.iter().any(|s| s.is_tor);
+  let is_datacenter = signals.iter().any(|s| s.is_datacenter);
+  let is_mobile = signals.iter().any(|s| s.is_mobile);
+  let fraud_score = signals.iter().filter_map(|s| s.fraud_score).max();
+  let rir = signals.iter().find_map(|s| s.rir.as_deref());
+  let asn = signals.iter().find_map(|s| s.asn.clone());
+  let org = signals.iter().find_map(|s| s.org.clone());
+  let isp = signals.iter().find_map(|s| s.isp.clone());
+  let conn_type = signals.iter().find_map(|s| s.conn_type.as_deref());
+  let ipquery_cc = signals
+    .iter()
+    .find(|s| s.source == "ipquery")
+    .and_then(|s| s.country_code.as_deref());
+  let ipapi_cc = signals
+    .iter()
+    .find(|s| s.source == "ip-api")
+    .and_then(|s| s.country_code.as_deref());
+  let ipwho_cc = signals
+    .iter()
+    .find(|s| s.source == "ipwho.is")
+    .and_then(|s| s.country_code.as_deref());
+  let primary_cc = ipapi_cc.or(ipwho_cc).or(ipquery_cc);
+  let alt_cc = ipquery_cc
+    .filter(|c| Some(*c) != primary_cc)
+    .or_else(|| ipwho_cc.filter(|c| Some(*c) != primary_cc));
+  let is_native = detect_ip_native_from_rir(rir, primary_cc, alt_cc);
+  let location = signals
+    .iter()
+    .find(|s| s.location.as_deref().is_some_and(location_has_city))
+    .and_then(|s| s.location.clone())
+    .or_else(|| signals.iter().find_map(|s| s.location.clone()));
+
+  let ip_type = if is_mobile {
+    "mobile"
+  } else if is_datacenter {
+    "datacenter"
+  } else if conn_type == Some("business") {
+    "business"
+  } else if !is_proxy && !is_vpn && !is_tor {
+    "residential"
+  } else {
+    "unknown"
+  };
+
+  let (score, level) = compute_ip_purity_score(
+    is_tor,
+    is_proxy,
+    is_vpn,
+    is_datacenter,
+    is_native,
+    fraud_score,
+  );
+  let sources: Vec<String> = signals.iter().map(|s| s.source.to_string()).collect();
+
+  let report = IpPurityReport {
+    ip: ip.clone(),
+    score,
+    level: level.to_string(),
+    ip_type: ip_type.to_string(),
+    is_native,
+    is_proxy,
+    is_vpn,
+    is_tor,
+    is_datacenter,
+    is_mobile,
+    fraud_score,
+    asn,
+    org,
+    isp,
+    country_code: primary_cc.map(ToString::to_string),
+    location,
+    sources,
+  };
+  cache_ip_purity(&ip, &report);
+  Some(report)
 }

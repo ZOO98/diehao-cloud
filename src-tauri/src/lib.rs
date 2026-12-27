@@ -8,8 +8,10 @@ mod doc_extract;
 mod extensions;
 mod group_orchestrator;
 mod group_transport;
+mod hot_update;
 #[cfg(desktop)]
 mod im_channel;
+mod local_gateway;
 #[cfg(desktop)]
 mod mcp_bridge;
 mod note_agent;
@@ -43,7 +45,8 @@ use site_adapters::SiteAdaptersSnapshot;
 use storage::{
   AccountKey, BrowserBridgeStatus, ComputerUseSettings, ExternalAgentKind,
   GroupMemberRole, GroupSharedSkill, GroupWorkflowMode, ImChannelConfig, ImChannelRuntimeStatus,
-  ImWechatQrPollResult, ImWechatQrStartResult, LocalMcpStatus, McpServerConfig, McpToolTestResult,
+  ImWechatQrPollResult, ImWechatQrStartResult, LocalGatewayConfig, LocalGatewayPoolTestResult,
+  LocalGatewayStatus, LocalMcpStatus, McpServerConfig, McpToolTestResult,
   SubscriptionNode,
 };
 use sync_bundle::{
@@ -77,9 +80,12 @@ async fn get_manager_state(mgr: State<'_, Arc<SessionManager>>) -> Result<Manage
 }
 
 #[tauri::command]
-fn mark_manager_ui_painted() {
+fn mark_manager_ui_painted(app: AppHandle) {
   #[cfg(desktop)]
   MANAGER_UI_MOUNTED.store(true, Ordering::SeqCst);
+  if let Ok(dir) = app.path().app_data_dir() {
+    hot_update::mark_hot_bundle_boot_ok(&dir);
+  }
 }
 
 #[tauri::command]
@@ -104,6 +110,9 @@ async fn add_account(
   proxy_pool_id: Option<String>,
   proxy_pool_node_id: Option<String>,
   proxy_via_relay: Option<bool>,
+  proxy_relay_url: Option<String>,
+  proxy_skip_system_proxy: Option<bool>,
+  group_name: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   mgr
     .add_account(
@@ -116,6 +125,9 @@ async fn add_account(
       proxy_pool_id.as_deref(),
       proxy_pool_node_id.as_deref(),
       proxy_via_relay,
+      proxy_relay_url.as_deref(),
+      proxy_skip_system_proxy,
+      group_name.as_deref(),
     )
     .await
 }
@@ -133,6 +145,9 @@ async fn rename_account(
   proxy_pool_id: Option<String>,
   proxy_pool_node_id: Option<String>,
   proxy_via_relay: Option<bool>,
+  proxy_relay_url: Option<String>,
+  proxy_skip_system_proxy: Option<bool>,
+  group_name: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   mgr
     .update_account_settings(
@@ -145,7 +160,33 @@ async fn rename_account(
       proxy_pool_id.as_deref(),
       proxy_pool_node_id.as_deref(),
       proxy_via_relay,
+      proxy_relay_url.as_deref(),
+      proxy_skip_system_proxy,
+      group_name.as_deref(),
     )
+    .await
+}
+
+#[tauri::command]
+async fn batch_set_account_group(
+  mgr: State<'_, Arc<SessionManager>>,
+  account_keys: Vec<storage::AccountKey>,
+  group_name: Option<String>,
+) -> Result<ManagerSnapshot, String> {
+  mgr
+    .batch_set_account_group(&account_keys, group_name.as_deref())
+    .await
+}
+
+#[tauri::command]
+async fn rename_account_group(
+  mgr: State<'_, Arc<SessionManager>>,
+  old_name: String,
+  new_name: Option<String>,
+  provider_id: Option<String>,
+) -> Result<ManagerSnapshot, String> {
+  mgr
+    .rename_account_group(&old_name, new_name.as_deref(), provider_id.as_deref())
     .await
 }
 
@@ -702,6 +743,15 @@ async fn remove_account(
   uuid: String,
 ) -> Result<ManagerSnapshot, String> {
   mgr.remove_account(&app, &provider_id, &uuid).await
+}
+
+#[tauri::command]
+async fn batch_remove_accounts(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  account_keys: Vec<storage::AccountKey>,
+) -> Result<ManagerSnapshot, String> {
+  mgr.batch_remove_accounts(&app, &account_keys).await
 }
 
 #[tauri::command]
@@ -1300,6 +1350,20 @@ async fn focus_manager_webview(webview: tauri::Webview) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn open_muse_network_url(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+  url: Option<String>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以打开 Muse 互联链接".to_string());
+  }
+  mgr.open_muse_network_url(&app, &uuid, url).await
+}
+
+#[tauri::command]
 async fn set_ui_zoom(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -1322,6 +1386,15 @@ async fn set_desktop_drawer_open(
   open: bool,
 ) -> Result<(), String> {
   mgr.set_desktop_drawer_open(&app, open).await
+}
+
+#[tauri::command]
+async fn set_desktop_resizing(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  active: bool,
+) -> Result<(), String> {
+  mgr.set_desktop_resizing(&app, active).await
 }
 
 #[tauri::command]
@@ -1371,17 +1444,13 @@ async fn set_app_language(
   if webview.label() != "manager" {
     return Err("Only the account manager can change the app language".to_string());
   }
-  let english = match language.as_str() {
-    "en" => true,
-    "zh-CN" => false,
-    _ => return Err("Unsupported app language".to_string()),
-  };
+  let english = !welfare::is_chinese_locale_tag(&language);
   app.state::<Arc<SessionManager>>().set_ui_language(english);
 
   #[cfg(desktop)]
   {
     let (toggle, quit, tooltip) = if english {
-      ("Show / Hide Window", "Quit 叠号", "叠号 · AI Account Manager")
+      ("Show / Hide Window", "Quit Diehao", "Diehao · AI Account Manager")
     } else {
       ("显示 / 隐藏窗口", "退出叠号", "叠号 · AI 助手账号切换器")
     };
@@ -1443,6 +1512,8 @@ async fn test_account_proxy(
   proxy_pool_id: Option<String>,
   proxy_pool_node_id: Option<String>,
   proxy_via_relay: Option<bool>,
+  proxy_relay_url: Option<String>,
+  proxy_skip_system_proxy: Option<bool>,
 ) -> Result<ProxyTestResult, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以测试代理连接".to_string());
@@ -1456,6 +1527,35 @@ async fn test_account_proxy(
       proxy_pool_id.as_deref(),
       proxy_pool_node_id.as_deref(),
       proxy_via_relay,
+      proxy_relay_url.as_deref(),
+      proxy_skip_system_proxy,
+    )
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn check_ip_purity(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  ip: Option<String>,
+  provider_id: Option<String>,
+  account_uuid: Option<String>,
+  proxy_pool_id: Option<String>,
+  proxy_pool_node_id: Option<String>,
+) -> Result<crate::platform::IpPurityReport, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以检测 IP 纯净度".to_string());
+  }
+  mgr
+    .check_ip_purity(
+      &app,
+      ip.as_deref(),
+      provider_id.as_deref(),
+      account_uuid.as_deref(),
+      proxy_pool_id.as_deref(),
+      proxy_pool_node_id.as_deref(),
     )
     .await
 }
@@ -1517,6 +1617,7 @@ async fn save_proxy_pool(
   bypass_tun: Option<bool>,
   dynamic_rotating: Option<bool>,
   enable_ipv6: Option<bool>,
+  account_node_assignments: Option<Vec<session_manager::ProxyPoolAccountAssignment>>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以配置代理池".to_string());
@@ -1535,6 +1636,7 @@ async fn save_proxy_pool(
       bypass_tun.unwrap_or(true),
       dynamic_rotating.unwrap_or(false),
       enable_ipv6,
+      account_node_assignments,
     )
     .await
 }
@@ -1627,11 +1729,14 @@ async fn clear_account_data(
   webview: tauri::Webview,
   provider_id: String,
   uuid: String,
+  force: Option<bool>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以清理账号缓存".to_string());
   }
-  mgr.clear_account_data(&app, &provider_id, &uuid).await
+  mgr
+    .clear_account_data_with_options(&app, &provider_id, &uuid, force.unwrap_or(false))
+    .await
 }
 
 #[tauri::command]
@@ -1682,6 +1787,34 @@ async fn submit_diagnostic_report(
 }
 
 #[tauri::command]
+async fn set_user_avatar(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  avatar_url: Option<String>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以修改头像".to_string());
+  }
+  mgr.set_user_avatar(&app, avatar_url).await
+}
+
+#[tauri::command]
+async fn clear_account_video_cooldown(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  uuid: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以管理视频冷却".to_string());
+  }
+  let pid = providers::ProviderId::parse(&provider_id).ok_or_else(|| "无效的服务标识".to_string())?;
+  mgr.clear_account_video_cooldown(&app, &pid, &uuid).await
+}
+
+#[tauri::command]
 async fn update_app_settings(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -1692,6 +1825,7 @@ async fn update_app_settings(
   global_shortcut: String,
   auto_approve: Option<bool>,
   isolate_same_proxy_keep_alive: Option<bool>,
+  shared_ip_warning_enabled: Option<bool>,
   max_warm_desktop_views: Option<u8>,
   idle_reclaim_mins: Option<u16>,
   silent_sync_interval_mins: Option<u16>,
@@ -1710,6 +1844,12 @@ async fn update_app_settings(
   translation_target_lang: Option<String>,
   translation_secondary_lang: Option<String>,
   translation_muse_uuids: Option<Vec<String>>,
+  muse_video_auto_switch_enabled: Option<bool>,
+  muse_direct_include_history: Option<bool>,
+  muse_video_switch_scope: Option<String>,
+  muse_video_switch_group: Option<String>,
+  muse_video_cooldown_hours: Option<u16>,
+  muse_video_max_switches: Option<u8>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以修改应用设置".to_string());
@@ -1723,6 +1863,7 @@ async fn update_app_settings(
       &global_shortcut,
       auto_approve,
       isolate_same_proxy_keep_alive,
+      shared_ip_warning_enabled,
       max_warm_desktop_views,
       idle_reclaim_mins,
       silent_sync_interval_mins,
@@ -1741,6 +1882,12 @@ async fn update_app_settings(
       translation_target_lang,
       translation_secondary_lang,
       translation_muse_uuids,
+      muse_video_auto_switch_enabled,
+      muse_direct_include_history,
+      muse_video_switch_scope,
+      muse_video_switch_group,
+      muse_video_cooldown_hours,
+      muse_video_max_switches,
     )
     .await
 }
@@ -2015,6 +2162,44 @@ async fn get_browser_bridge_status(
       extension_dir: None,
     })
   }
+}
+
+#[tauri::command]
+async fn get_local_gateway_status(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<LocalGatewayStatus, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以查看本地 API 网关状态".to_string());
+  }
+  Ok(local_gateway::get_status(mgr.inner()).await)
+}
+
+#[tauri::command]
+async fn update_local_gateway_config(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  config: LocalGatewayConfig,
+  regenerate_key: Option<bool>,
+) -> Result<LocalGatewayStatus, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以修改本地 API 网关配置".to_string());
+  }
+  local_gateway::update_config(&app, mgr.inner(), config, regenerate_key.unwrap_or(false)).await
+}
+
+#[tauri::command]
+async fn test_local_gateway_pool(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  pool_id: String,
+) -> Result<LocalGatewayPoolTestResult, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以测试本地 API 网关账号池".to_string());
+  }
+  local_gateway::test_pool(&app, mgr.inner(), &pool_id).await
 }
 
 #[tauri::command]
@@ -2632,6 +2817,7 @@ async fn self_hosted_sync_auth(
   username: String,
   password: String,
   invite_code: Option<String>,
+  turnstile_token: Option<String>,
   sync_passphrase: String,
   is_register: bool,
   sync_realtime_enabled: Option<bool>,
@@ -2646,6 +2832,7 @@ async fn self_hosted_sync_auth(
       username,
       password,
       invite_code,
+      turnstile_token,
       sync_passphrase,
       is_register,
       sync_realtime_enabled.unwrap_or(true),
@@ -2691,6 +2878,7 @@ async fn self_hosted_sync_logout(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn account_auth(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -2699,13 +2887,89 @@ async fn account_auth(
   username: String,
   password: String,
   invite_code: Option<String>,
+  turnstile_token: Option<String>,
   is_register: bool,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以登录叠号账号".to_string());
   }
   mgr
-    .account_auth(&app, server_url, username, password, invite_code, is_register)
+    .account_auth(
+      &app,
+      server_url,
+      username,
+      password,
+      invite_code,
+      turnstile_token,
+      is_register,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn account_change_password(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  old_password: String,
+  new_password: String,
+) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以修改密码".to_string());
+  }
+  mgr
+    .account_change_password(&app, old_password, new_password)
+    .await
+}
+
+#[tauri::command]
+async fn account_send_password_reset_code(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  server_url: Option<String>,
+  email: String,
+  turnstile_token: Option<String>,
+) -> Result<u64, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以发送重置密码验证码".to_string());
+  }
+  mgr
+    .account_send_password_reset_code(&app, server_url, email, turnstile_token)
+    .await
+}
+
+#[tauri::command]
+async fn account_confirm_password_reset(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  server_url: Option<String>,
+  email: String,
+  code: String,
+  new_password: String,
+) -> Result<String, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以重置密码".to_string());
+  }
+  mgr
+    .account_confirm_password_reset(&app, server_url, email, code, new_password)
+    .await
+}
+
+#[tauri::command]
+async fn reset_cloud_e2ee_passphrase(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  new_passphrase: String,
+  push_local_now: bool,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以重置加密口令".to_string());
+  }
+  mgr
+    .reset_cloud_e2ee_passphrase(&app, new_passphrase, push_local_now)
     .await
 }
 
@@ -3279,12 +3543,19 @@ async fn update_group_knowledge(
   shared_context: String,
   shared_skills: Vec<GroupSharedSkill>,
   member_roles: Vec<GroupMemberRole>,
+  muse_session_mode: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以保存群聊知识配置".to_string());
   }
   let snap = mgr
-    .update_group_knowledge(group_id.clone(), shared_context, shared_skills, member_roles)
+    .update_group_knowledge(
+      group_id.clone(),
+      shared_context,
+      shared_skills,
+      member_roles,
+      muse_session_mode,
+    )
     .await?;
   mgr.enqueue_group_upsert_by_id(&app, &group_id).await;
   Ok(snap)
@@ -3632,6 +3903,16 @@ async fn download_and_install_update(
 }
 
 #[tauri::command]
+async fn apply_frontend_hot_update(app: AppHandle) -> Result<InstallUpdateOutcome, String> {
+  hot_update::apply_frontend_hot_update(&app).await
+}
+
+#[tauri::command]
+async fn rollback_frontend_hot_update(app: AppHandle) -> Result<(), String> {
+  hot_update::rollback_frontend_hot_update(&app)
+}
+
+#[tauri::command]
 async fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
   updater::open_external_url(&app, &url).await
 }
@@ -3652,6 +3933,14 @@ async fn get_sponsors(
   force: Option<bool>,
 ) -> Result<welfare::SponsorsPayload, String> {
   Ok(manager.get_sponsors(force.unwrap_or(false)).await)
+}
+
+#[tauri::command]
+async fn get_announcements(
+  manager: State<'_, Arc<SessionManager>>,
+  force: Option<bool>,
+) -> Result<welfare::AnnouncementsPayload, String> {
+  Ok(manager.get_announcements(force.unwrap_or(false)).await)
 }
 
 #[tauri::command]
@@ -3686,11 +3975,20 @@ async fn join_lottery(
 }
 
 #[tauri::command]
+async fn get_server_turnstile_config(
+  manager: State<'_, Arc<SessionManager>>,
+  server_url: Option<String>,
+) -> Result<welfare::TurnstilePublicConfig, String> {
+  manager.get_server_turnstile_config(server_url).await
+}
+
+#[tauri::command]
 async fn send_account_email_code(
   manager: State<'_, Arc<SessionManager>>,
   email: String,
+  turnstile_token: Option<String>,
 ) -> Result<String, String> {
-  manager.send_account_email_code(email).await
+  manager.send_account_email_code(email, turnstile_token).await
 }
 
 #[tauri::command]
@@ -3836,7 +4134,7 @@ fn try_forward_cue_callback_from_cli() -> bool {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-  let _ = rustls::crypto::ring::default_provider().install_default();
+  let _ = crate::platform::default_rustls_crypto_provider().install_default();
   #[cfg(desktop)]
   if try_forward_cue_callback_from_cli() {
     return;
@@ -3852,6 +4150,54 @@ pub fn run() {
     });
 
   let builder = tauri::Builder::default();
+
+  let builder = builder.register_uri_scheme_protocol("hotdist", |ctx, req| {
+    if ctx.webview_label() != "manager" {
+      return tauri::http::Response::builder()
+        .status(403)
+        .body(Vec::new())
+        .expect("static 403 response");
+    }
+    let dir = match ctx.app_handle().path().app_data_dir() {
+      Ok(d) => d,
+      Err(_) => {
+        return tauri::http::Response::builder()
+          .status(404)
+          .body(Vec::new())
+          .expect("static 404 response");
+      }
+    };
+    hot_update::serve_hotdist_request(&dir, req.uri().path())
+  });
+
+  #[cfg(desktop)]
+  let builder = builder.register_uri_scheme_protocol("musespace", |_ctx, req| {
+    let raw_path = req.uri().path();
+    let token = raw_path.strip_prefix("/preview/").unwrap_or("").trim();
+    if let Some(html) = protocol_muse::lookup_muse_space_preview_html(token) {
+      tauri::http::Response::builder()
+        .status(200)
+        .header("Content-Type", "text/html; charset=utf-8")
+        .header("Cache-Control", "no-store")
+        .header(
+          "Content-Security-Policy",
+          "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' https: data: blob:; style-src 'unsafe-inline' https: data: blob:; img-src https: data: blob:; font-src https: data: blob:; media-src https: data: blob:; connect-src https: data: blob:; frame-src 'none'; form-action 'none'; base-uri 'none';",
+        )
+        .body(html.into_bytes())
+        .unwrap_or_else(|_| {
+          tauri::http::Response::builder()
+            .status(500)
+            .body(b"preview response error".to_vec())
+            .expect("static response")
+        })
+    } else {
+      tauri::http::Response::builder()
+        .status(404)
+        .header("Content-Type", "text/plain; charset=utf-8")
+        .body(b"Muse Space preview not found".to_vec())
+        .expect("static 404 response")
+    }
+  });
 
   #[cfg(desktop)]
   let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
@@ -3898,9 +4244,14 @@ pub fn run() {
         use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
         use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-        let toggle_item = MenuItem::with_id(app, "tray_toggle", "显示 / 隐藏窗口", true, None::<&str>)?;
+        let (toggle_label, quit_label, tooltip_label) = if session_mgr.is_ui_english() {
+          ("Show / Hide Window", "Quit Diehao", "Diehao · AI Account Manager")
+        } else {
+          ("显示 / 隐藏窗口", "退出叠号", "叠号 · AI 助手账号切换器")
+        };
+        let toggle_item = MenuItem::with_id(app, "tray_toggle", toggle_label, true, None::<&str>)?;
         let sep_item = PredefinedMenuItem::separator(app)?;
-        let quit_item = MenuItem::with_id(app, "tray_quit", "退出叠号", true, None::<&str>)?;
+        let quit_item = MenuItem::with_id(app, "tray_quit", quit_label, true, None::<&str>)?;
         let tray_menu = Menu::with_items(app, &[&toggle_item, &sep_item, &quit_item])?;
         let tray_icon = match app.default_window_icon().cloned() {
           Some(icon) => icon,
@@ -3910,7 +4261,7 @@ pub fn run() {
         let _tray = TrayIconBuilder::with_id("main-tray")
           .icon(tray_icon)
           .menu(&tray_menu)
-          .tooltip("叠号 · AI 助手账号切换器")
+          .tooltip(tooltip_label)
           .show_menu_on_left_click(false)
           .on_menu_event(move |app_handle, event| match event.id().as_ref() {
             "tray_toggle" => SessionManager::toggle_main_window(app_handle),
@@ -3938,6 +4289,8 @@ pub fn run() {
           toggle: toggle_item,
           quit: quit_item,
         });
+        #[cfg(target_os = "macos")]
+        platform::disable_macos_app_nap();
         SessionManager::register_desktop_stop_shortcut(app.handle());
 
         let saved_win_state = load_desktop_window_state(&win_state_path);
@@ -4024,8 +4377,11 @@ pub fn run() {
               .disable_drag_drop_handler()
               .on_navigation(|url| {
                 url.as_str() == "about:blank"
+                  || url.as_str() == "about:srcdoc"
                   || url.scheme() == "tauri"
+                  || url.scheme() == "musespace"
                   || url.domain() == Some("tauri.localhost")
+                  || url.domain() == Some("musespace.localhost")
                   || (cfg!(dev) && url.host_str() == Some("localhost"))
               });
           #[cfg(windows)]
@@ -4136,8 +4492,11 @@ pub fn run() {
                     .initialization_script("window.__maamForcePerfMode = true;")
                     .on_navigation(|url| {
                       url.as_str() == "about:blank"
+                        || url.as_str() == "about:srcdoc"
                         || url.scheme() == "tauri"
+                        || url.scheme() == "musespace"
                         || url.domain() == Some("tauri.localhost")
+                        || url.domain() == Some("musespace.localhost")
                         || (cfg!(dev) && url.host_str() == Some("localhost"))
                     });
                 if let Ok(new_wv) = win.add_child(
@@ -4344,6 +4703,7 @@ pub fn run() {
       add_account,
       rename_account,
       test_account_proxy,
+      check_ip_purity,
       update_relay_proxy_settings,
       fetch_subscription_nodes,
       save_proxy_pool,
@@ -4392,18 +4752,25 @@ pub fn run() {
       set_protocol_capture_enabled,
       export_protocol_capture,
       remove_account,
+      batch_remove_accounts,
       reorder_accounts,
+      batch_set_account_group,
+      rename_account_group,
       reorder_providers,
       reorder_group_chats,
       reload_account,
       clear_account_data,
+      clear_account_video_cooldown,
+      set_user_avatar,
       reveal_downloaded_file,
       pick_download_directory,
       switch_account,
       set_modal_active,
       focus_manager_webview,
+      open_muse_network_url,
       set_ui_zoom,
       set_desktop_drawer_open,
+      set_desktop_resizing,
       set_desktop_left_pane_width,
       set_app_theme,
       set_app_language,
@@ -4461,6 +4828,9 @@ pub fn run() {
       update_computer_use_settings,
       stop_desktop_control,
       resolve_desktop_approval,
+      get_local_gateway_status,
+      update_local_gateway_config,
+      test_local_gateway_pool,
       get_local_mcp_status,
       update_local_mcp_server,
       upsert_mcp_server,
@@ -4477,15 +4847,19 @@ pub fn run() {
       reset_site_adapter_overrides,
       check_for_updates,
       download_and_install_update,
+      apply_frontend_hot_update,
+      rollback_frontend_hot_update,
       get_community_qr,
       get_special_thanks,
       get_sponsors,
+      get_announcements,
       get_current_lottery,
       get_my_wins,
       claim_lottery_win,
       join_lottery,
       send_account_email_code,
       bind_account_email,
+      get_server_turnstile_config,
       window_control,
       open_external_url,
       export_sync_bundle,
@@ -4507,6 +4881,10 @@ pub fn run() {
       self_hosted_sync_logout,
       self_hosted_sync_pull_events_now,
       account_auth,
+      account_change_password,
+      account_send_password_reset_code,
+      account_confirm_password_reset,
+      reset_cloud_e2ee_passphrase,
       account_refresh_profile,
       account_list_devices,
       account_revoke_device,
