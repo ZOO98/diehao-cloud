@@ -280,7 +280,7 @@ pub fn prune_idle_bridges(max_idle_ms: u64) -> usize {
     return 0;
   };
   let now = now_unix_ms();
-  let stale_keys: Vec<(String, bool)> = guard
+  let stale_keys: Vec<(String, bool, bool)> = guard
     .iter()
     .filter(|(_, entry)| {
       !entry.alive.load(Ordering::Acquire)

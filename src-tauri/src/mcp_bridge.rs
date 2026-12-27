@@ -2380,6 +2380,9 @@ async fn execute_diehao_mcp_tool_with_exclude(
             Some(""),
             Some(""),
             Some(false),
+            None,
+            None,
+            None,
           )
           .await?
       } else {
@@ -2447,6 +2450,9 @@ async fn execute_diehao_mcp_tool_with_exclude(
             Some(&target_pool.id),
             resolved_node_id.as_deref(),
             Some(false),
+            None,
+            None,
+            None,
           )
           .await?
       };

@@ -45,7 +45,6 @@ pub fn normalize_external_agent_input(
   system_prompt: Option<&str>,
   created_at_ms: Option<u64>,
 ) -> Result<ExternalAgentRecord, String> {
-  let clean_avatar_url = crate::storage::sanitize_custom_avatar_url(avatar_url)?;
   let clean_id = match id.map(str::trim).filter(|s| !s.is_empty()) {
     Some(raw) => normalize_uuid(raw).ok_or_else(|| "外部成员 ID 格式非法".to_string())?,
     None => Uuid::new_v4().hyphenated().to_string(),
@@ -874,11 +873,6 @@ where
   } else {
     system_prompt.trim()
   };
-  let extra_note_suffix = extra_system_note
-    .map(str::trim)
-    .filter(|s| !s.is_empty())
-    .map(|s| format!("\n\n{s}"))
-    .unwrap_or_default();
   let full_sys = if include_desktop_tools {
     format!(
       "{base_sys}\n\n当前操作系统：{os_label}。\n\
@@ -1194,9 +1188,7 @@ where
       } else {
         DesktopToolRisk::ReadOnly
       };
-      let summary = if is_extra_tool {
-        crate::mcp_bridge::summarize_brain_orchestration_tool(&tool_name, &args_val)
-      } else if let Some(ref b) = mcp_binding {
+      let summary = if let Some(ref b) = mcp_binding {
         format!("MCP 工具 [{}]：{}", b.server.name, b.remote_name)
       } else if is_brain_ws_tool {
         format!("大脑工作区工具：{tool_name}")
@@ -1329,19 +1321,7 @@ where
         compact_summary.clone(),
         format!("{loop_action_prefix}（{step_lbl}）：{compact_summary}"),
       );
-      let exec_res = if is_extra_tool {
-        if let Some(ref mut cb) = on_extra_tool {
-          cb(tool_name.clone(), args_val.clone())
-            .await
-            .map(|text| crate::desktop_tools::DesktopToolOutput {
-              text,
-              screenshot_jpeg_b64: None,
-              outbound_file: None,
-            })
-        } else {
-          Err("未挂载内置大脑调度执行器".to_string())
-        }
-      } else if let Some(ref b) = mcp_binding {
+      let exec_res = if let Some(ref b) = mcp_binding {
         mcp_pool
           .call_tool(b, args_val.clone())
           .await
@@ -1791,7 +1771,6 @@ mod tests {
       Some("data:image/png;base64,iVBORw0KGgo="),
       Some("你是测试管家"),
       None,
-      None,
     )
     .expect("localhost http should succeed");
     assert_eq!(local_ok.base_url, "http://127.0.0.1:11434/v1");
@@ -1822,7 +1801,6 @@ mod tests {
       false,
       false,
       Some("https://example.com/cli-avatar.png"),
-      None,
       None,
       None,
     )

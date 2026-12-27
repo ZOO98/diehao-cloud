@@ -544,7 +544,7 @@ pub async fn execute_builtin_control_tool(
       let snap_after = if rotate {
         mgr.rotate_account_proxy_session(app, acc.provider_id.as_str(), &acc.uuid).await?
       } else if clear {
-        mgr.update_account_settings(app, acc.provider_id.as_str(), &acc.uuid, &acc.alias, Some(""), None, Some(""), Some(""), Some(false)).await?
+        mgr.update_account_settings(app, acc.provider_id.as_str(), &acc.uuid, &acc.alias, Some(""), None, Some(""), Some(""), Some(false), None, None, None).await?
       } else {
         let pool_id_arg = args.get("proxy_pool_id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
         let pool_name_arg = args.get("proxy_pool_name").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
@@ -571,7 +571,7 @@ pub async fn execute_builtin_control_tool(
         } else {
           String::new()
         };
-        mgr.update_account_settings(app, acc.provider_id.as_str(), &acc.uuid, &acc.alias, Some(""), None, Some(&pool.id), Some(&node_id), Some(false)).await?
+        mgr.update_account_settings(app, acc.provider_id.as_str(), &acc.uuid, &acc.alias, Some(""), None, Some(&pool.id), Some(&node_id), Some(false), None, None, None).await?
       };
       let updated = snap_after.accounts.iter().find(|a| a.provider_id == acc.provider_id && a.uuid == acc.uuid);
       Ok(json!({

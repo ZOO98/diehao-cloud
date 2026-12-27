@@ -2756,7 +2756,7 @@ impl SessionManager {
                   crate::protocol_muse::resolve_approval_and_resume_in_session_with_auto_approve(
                     proxy_url.as_ref(),
                     &cookie_header,
-                    Some(&clean_sid),
+                    clean_sid.as_deref(),
                     &approval.approval_id,
                     &decision,
                     approval.message_revision,
