@@ -1,6 +1,6 @@
-> **⚠️ Important Notice: Personal Testing Repository — Not Recommended for Others**
+> **⚠️ Important Notice: Personal Cloud-Edition Experiment — Not Recommended for Others**
 >
-> This repository is strictly for **ZOO98's personal testing, experiments, and self-compiled builds**, and is **NOT recommended for other users to download, deploy, or rely on**. It frequently contains untested experimental changes, breaking modifications, and unstable builds.
+> This repository (`ZOO98/diehao-cloud`) is strictly for **ZOO98's personal cloud-architecture experiments, self-hosting tests, and self-compiled builds**, and is **NOT recommended for other users to download, deploy, or rely on**. It frequently contains untested experimental changes, aggressive feature trimming, breaking refactors, and unstable builds.
 >
 > For a stable and official version of Diehao, please use the upstream repository **[ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager)** by **[@ldjx7](https://github.com/ldjx7)** ([Apache-2.0](./LICENSE)). All upstream code and modifications to upstream files remain under [Apache-2.0](./LICENSE) (see [NOTICE](./NOTICE)); only ZOO98's independent newly added modules carry [MITNC-1.1](./LICENSE-MITNC).
 
