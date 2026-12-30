@@ -20,9 +20,9 @@ export function renderMarkdown(md: string): string {
   text = escapeHtml(text);
 
   // Headings
-  text = text.replace(/^### (.+)$/gm, "<h4>$1</h4>");
-  text = text.replace(/^## (.+)$/gm, "<h3>$1</h3>");
-  text = text.replace(/^# (.+)$/gm, "<h2>$1</h2>");
+  text = text.replace(/^### (.+)$/gm, "\n\n<h4>$1</h4>\n\n");
+  text = text.replace(/^## (.+)$/gm, "\n\n<h3>$1</h3>\n\n");
+  text = text.replace(/^# (.+)$/gm, "\n\n<h2>$1</h2>\n\n");
 
   // Bold & inline code & links
   text = text.replace(/`([^`]+)`/g, "<code>$1</code>");
