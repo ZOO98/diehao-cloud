@@ -61,6 +61,24 @@ pub mod providers {
     pub fn is_muse(&self) -> bool {
       self.0 == "muse"
     }
+    pub fn is_hark(&self) -> bool {
+      self.0 == "hark"
+    }
+    pub fn is_cue(&self) -> bool {
+      self.0 == "cue"
+    }
+    pub fn is_xiaodou(&self) -> bool {
+      self.0 == "xiaodou"
+    }
+    pub fn is_dot(&self) -> bool {
+      self.0 == "dot"
+    }
+    pub fn is_gemini(&self) -> bool {
+      self.0 == "gemini"
+    }
+    pub fn is_plugin(&self) -> bool {
+      self.0.starts_with("plugin:")
+    }
   }
 }
 

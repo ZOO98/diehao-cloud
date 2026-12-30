@@ -12,9 +12,10 @@ axum = { version = "0.7", features = ["ws", "multipart"] }
 base64 = "0.22"
 futures-util = "0.3"
 hmac = "0.12"
+hyper-util = { version = "0.1", features = ["client-proxy-system"] }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 rand = "0.8"
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "json", "query", "gzip", "deflate"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "json", "query", "gzip", "deflate", "stream"] }
 rusqlite = { version = "0.32.1", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
@@ -32,3 +33,6 @@ webpki-roots = "1"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "allow", check-cfg = ['cfg(desktop)', 'cfg(has_local_extensions)'] }

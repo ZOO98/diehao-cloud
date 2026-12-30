@@ -113,6 +113,30 @@ impl BrowserBridgeHub {
     }
   }
 
+  async fn register_client(
+    &self,
+    cid: String,
+    lbl: String,
+    ver: String,
+    tx: mpsc::UnboundedSender<String>,
+  ) {
+    let now = now_ms();
+    let mut st = self.inner.lock().await;
+    st.clients.insert(
+      cid.clone(),
+      ClientHandle {
+        info: ConnectedBrowserClient {
+          client_id: cid,
+          label: lbl,
+          extension_version: ver,
+          connected_at_ms: now,
+          last_ping_ms: now,
+        },
+        tx,
+      },
+    );
+  }
+
   pub async fn handle_socket(
     &self,
     socket: WebSocket,
@@ -130,33 +154,15 @@ impl BrowserBridgeHub {
       authenticated = true;
     }
 
-    let register_client = |hub: &BrowserBridgeHub, cid: String, lbl: String, ver: String, tx: mpsc::UnboundedSender<String>| async move {
-      let now = now_ms();
-      let mut st = hub.inner.lock().await;
-      st.clients.insert(
-        cid.clone(),
-        ClientHandle {
-          info: ConnectedBrowserClient {
-            client_id: cid,
-            label: lbl,
-            extension_version: ver,
-            connected_at_ms: now,
-            last_ping_ms: now,
-          },
-          tx,
-        },
-      );
-    };
-
     if authenticated {
-      register_client(
-        self,
-        client_id.clone(),
-        label.clone(),
-        ext_version.clone(),
-        out_tx.clone(),
-      )
-      .await;
+      self
+        .register_client(
+          client_id.clone(),
+          label.clone(),
+          ext_version.clone(),
+          out_tx.clone(),
+        )
+        .await;
       let _ = out_tx.send(
         json!({
           "type": "auth_ok",
@@ -199,7 +205,9 @@ impl BrowserBridgeHub {
                   .and_then(|v| v.as_str())
                   .unwrap_or(&ext_version)
                   .to_string();
-                register_client(self, client_id.clone(), lbl, ver, out_tx.clone()).await;
+                self
+                  .register_client(client_id.clone(), lbl, ver, out_tx.clone())
+                  .await;
                 let _ = out_tx.send(
                   json!({
                     "type": "auth_ok",

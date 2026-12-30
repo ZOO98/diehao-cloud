@@ -168,7 +168,7 @@ fn base32_decode(input: &str) -> Option<Vec<u8>> {
 }
 
 fn totp_at(secret_bytes: &[u8], counter: u64) -> String {
-  let mut mac = <Hmac<Sha1>>::new_from_slice(secret_bytes).expect("HMAC key");
+  let mut mac = <Hmac<Sha1> as hmac::Mac>::new_from_slice(secret_bytes).expect("HMAC key");
   mac.update(&counter.to_be_bytes());
   let hash = mac.finalize().into_bytes();
   let offset = (hash[hash.len() - 1] & 0x0f) as usize;
