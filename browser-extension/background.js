@@ -3,6 +3,7 @@ importScripts("cdp_engine.js");
 const DEFAULT_CONFIG = {
   port: 17865,
   token: "",
+  remoteWsUrl: "",
 };
 
 const STORAGE_CONFIG_KEY = "diehao_bridge_config";
@@ -114,6 +115,7 @@ async function loadConfig() {
       currentConfig = {
         port: Number(saved.port) >= 1024 && Number(saved.port) <= 65535 ? Number(saved.port) : 17865,
         token: typeof saved.token === "string" ? saved.token.trim() : "",
+        remoteWsUrl: typeof saved.remoteWsUrl === "string" ? saved.remoteWsUrl.trim() : "",
       };
     }
   } catch {
@@ -124,9 +126,11 @@ async function loadConfig() {
 
 async function saveConfig(next) {
   const port = Number(next?.port);
+  const rawRemote = typeof next?.remoteWsUrl === "string" ? next.remoteWsUrl.trim() : "";
   currentConfig = {
     port: Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : 17865,
     token: typeof next?.token === "string" ? next.token.trim() : "",
+    remoteWsUrl: /^wss?:\/\//i.test(rawRemote) ? rawRemote : "",
   };
   await chrome.storage.local.set({ [STORAGE_CONFIG_KEY]: currentConfig });
   return currentConfig;
@@ -378,14 +382,17 @@ async function connectWs(force = false) {
     ws = null;
   }
 
-  const reachable = await probeBridgeHealth(currentConfig.port);
-  if (mySeq !== connectSeq) return;
-  if (!reachable) {
-    connectionStatus = "disconnected";
-    lastError = "";
-    broadcastState();
-    scheduleReconnect();
-    return;
+  const isCloudMode = /^wss?:\/\//i.test(currentConfig.remoteWsUrl || "");
+  if (!isCloudMode) {
+    const reachable = await probeBridgeHealth(currentConfig.port);
+    if (mySeq !== connectSeq) return;
+    if (!reachable) {
+      connectionStatus = "disconnected";
+      lastError = "";
+      broadcastState();
+      scheduleReconnect();
+      return;
+    }
   }
   if (ws) {
     try {
@@ -398,7 +405,9 @@ async function connectWs(force = false) {
   lastError = "";
   broadcastState();
 
-  const url = `ws://127.0.0.1:${currentConfig.port}/ws`;
+  const url = isCloudMode
+    ? currentConfig.remoteWsUrl
+    : `ws://127.0.0.1:${currentConfig.port}/ws`;
   let socket;
   try {
     socket = new WebSocket(url);
@@ -1001,6 +1010,35 @@ async function handleServerMessage(msg) {
     return;
   }
   if (type === "pong") {
+    return;
+  }
+  if (type === "rpc_request") {
+    const requestId = msg.requestId || msg.id || "";
+    const method = msg.method || "";
+    const params = msg.params || {};
+    void (async () => {
+      try {
+        if (method === "get_page_snapshot") {
+          const tab = await resolveTargetTab(params.tabId);
+          const snap = await collectTabSnapshot(tab?.id, {
+            includeScreenshot: Boolean(params.includeScreenshot),
+            preferCdp: false,
+          });
+          sendWs({ type: "rpc_response", requestId, result: snap });
+        } else if (method === "list_tabs") {
+          const tabs = await chrome.tabs.query({});
+          sendWs({
+            type: "rpc_response",
+            requestId,
+            result: tabs.map((t) => ({ id: t.id, title: t.title, url: t.url, active: t.active })),
+          });
+        } else {
+          sendWs({ type: "rpc_response", requestId, error: `Unsupported cloud RPC method: ${method}` });
+        }
+      } catch (err) {
+        sendWs({ type: "rpc_response", requestId, error: String(err?.message || err) });
+      }
+    })();
     return;
   }
   if (type === "note_saved" || type === "notes_list" || type === "note_action_updated") {

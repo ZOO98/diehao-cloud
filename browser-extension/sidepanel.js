@@ -807,9 +807,10 @@ $("#refresh-btn").addEventListener("click", () => {
 $("#cfg-save-btn").addEventListener("click", async () => {
   const port = Number($("#cfg-port").value || 17865);
   const token = $("#cfg-token").value.trim();
+  const remoteWsUrl = ($("#cfg-remote-url")?.value || "").trim();
   await chrome.runtime.sendMessage({
     type: "save_config",
-    config: { port, token },
+    config: { port, token, remoteWsUrl },
   });
   $("#settings-drawer").classList.add("hidden");
 });
@@ -947,6 +948,9 @@ async function bootstrap() {
     state = initial;
     $("#cfg-port").value = String(state.config?.port || 17865);
     $("#cfg-token").value = state.config?.token || "";
+    if ($("#cfg-remote-url")) {
+      $("#cfg-remote-url").value = state.config?.remoteWsUrl || "";
+    }
     if (!state.config?.token) {
       $("#settings-drawer").classList.remove("hidden");
     }

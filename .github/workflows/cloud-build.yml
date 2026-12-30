@@ -1,0 +1,77 @@
+name: Build Diehao Cloud Server & PWA
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'cloud-server/**'
+      - 'cloud-web/**'
+      - 'src-tauri/src/protocol_muse.rs'
+      - 'src-tauri/src/protocol_client.rs'
+      - 'src-tauri/src/note_agent.rs'
+      - '.github/workflows/cloud-build.yml'
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish GitHub Release with diehao-cloud-server binary & PWA bundle
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-cloud-server:
+    name: Linux x86_64 Server + PWA + Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build Cloud PWA (cloud-web)
+        working-directory: cloud-web
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ./cloud-server -> target
+
+      - name: Run cloud-server unit & integration tests (incl. protocol_muse & FTS5 notes)
+        working-directory: cloud-server
+        run: cargo test -- --nocapture
+
+      - name: Build optimized diehao-cloud-server binary
+        working-directory: cloud-server
+        run: |
+          cargo build --release
+          strip target/release/diehao-cloud-server
+          ls -lh target/release/diehao-cloud-server
+
+      - name: Package release tarball
+        run: |
+          mkdir -p dist-cloud/web
+          cp cloud-server/target/release/diehao-cloud-server dist-cloud/diehao-cloud-server
+          cp -r cloud-web/dist/* dist-cloud/web/
+          tar -czf diehao-cloud-linux-x86_64.tar.gz -C dist-cloud .
+          sha256sum diehao-cloud-linux-x86_64.tar.gz > SHA256SUMS-cloud.txt
+          ls -lh diehao-cloud-linux-x86_64.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: diehao-cloud-linux-x86_64
+          path: |
+            diehao-cloud-linux-x86_64.tar.gz
+            SHA256SUMS-cloud.txt
+          if-no-files-found: error

@@ -25,6 +25,10 @@
 
       <section id="settings-drawer" class="settings-drawer hidden">
         <div class="drawer-row">
+          <label for="cfg-remote-url" id="lbl-remote-url">云端 WSS（留空走本地）</label>
+          <input id="cfg-remote-url" type="url" placeholder="wss://diehao.tsang98.studio/ws/browser-bridge" autocomplete="off" />
+        </div>
+        <div class="drawer-row">
           <label for="cfg-port" id="lbl-port">本地端口</label>
           <input id="cfg-port" type="number" min="1024" max="65535" value="17865" />
         </div>
@@ -35,7 +39,7 @@
         <div class="drawer-actions">
           <button id="cfg-save-btn" class="btn primary" type="button">保存并重连</button>
         </div>
-        <div id="cfg-hint" class="drawer-hint">在叠号桌面端「设置 → Chrome 浏览器伴侣」开启服务并复制配对密钥。</div>
+        <div id="cfg-hint" class="drawer-hint">填云端 WSS 地址可直连首尔云端叠号；留空则连本机桌面端。</div>
       </section>
 
       <section class="controls">
