@@ -1,8 +1,15 @@
-> **⚠️ Important Notice: Personal Cloud-Edition Experiment — Not Recommended for Others**
+> **⚠️ Important Notice: Personal Experimental Repository (Cloud Edition) — Do Not Download**
 >
-> This repository (`ZOO98/diehao-cloud`) is strictly for **ZOO98's personal cloud-architecture experiments, self-hosting tests, and self-compiled builds**, and is **NOT recommended for other users to download, deploy, or rely on**. It frequently contains untested experimental changes, aggressive feature trimming, breaking refactors, and unstable builds.
+> This repository (`ZOO98/diehao-cloud`) is strictly for **ZOO98's personal cloud-architecture experiments, self-hosting tests, and self-compiled builds**. It is **experimental in nature** and **NOT recommended for other users to download, deploy, or rely on**.
 >
-> For a stable and official version of Diehao, please use the upstream repository **[ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager)** by **[@ldjx7](https://github.com/ldjx7)** ([Apache-2.0](./LICENSE)). All upstream code and modifications to upstream files remain under [Apache-2.0](./LICENSE) (see [NOTICE](./NOTICE)); only ZOO98's independent newly added modules carry [MITNC-1.1](./LICENSE-MITNC).
+> **Repository Split (All Experimental — Not Recommended for Download)**:
+> - **Cloud Edition Experiment (this repo)**: [ZOO98/diehao-cloud](https://github.com/ZOO98/diehao-cloud) — Headless cloud server (`cloud-server/`) + PWA (`cloud-web/`) + FTS5 notes + ntfy + remote Chrome bridge (**do not download**)
+> - **Local Client Experiment (separate repo)**: [ZOO98/multi-agent-account-manager](https://github.com/ZOO98/multi-agent-account-manager) — Desktop/mobile local build experiment (**do not download**)
+> - **DSH Companion Plugin (separate repo)**: [ZOO98/diehao-dsh-plugin](https://github.com/ZOO98/diehao-dsh-plugin) — Personal experimental plugin suite (**do not download**)
+>
+> For a stable and official version of Diehao, please use the upstream repository **[ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager)** by **[@ldjx7](https://github.com/ldjx7)** ([Apache-2.0](./LICENSE)).
+>
+> **Licensing**: All upstream code and modifications to upstream files remain under [Apache-2.0](./LICENSE) (see [NOTICE](./NOTICE)); all independent modules authored by ZOO98 (`cloud-server/`, `cloud-web/`, and ZOO98 extensions) are licensed under **[MITNC-1.1 (MIT + No Capture License)](./LICENSE-MITNC)**.
 
 # Multi-Agent Account Manager (Diehao)
 

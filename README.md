@@ -1,10 +1,15 @@
-> **⚠️ 重要提示：个人云端实验仓库，不建议他人下载和使用**
+> **⚠️ 重要提示：个人实验性仓库（叠号云端版），不建议他人下载与使用**
 >
-> 本仓库（`ZOO98/diehao-cloud`）仅作为 **ZOO98 个人云端化架构实验、自托管测试与自编译用途**，**强烈不建议其他用户下载、部署或用于生产环境**。分支内可能频繁出现未充分测试的实验性改动、功能大裁剪、破坏性架构重构或不稳定构建。
+> 本仓库（`ZOO98/diehao-cloud`）仅作为 **ZOO98 个人云端化架构实验、自托管测试与自编译用途**，属于**实验性质**，**强烈不建议其他用户下载、部署或用于生产环境**。分支内可能频繁出现未充分测试的实验性改动、功能大幅裁剪、破坏性架构重构或不稳定构建。
+>
+> **仓库拆分说明（均为实验性质，不建议下载）**：
+> - **云端实验版（本仓库）**：[ZOO98/diehao-cloud](https://github.com/ZOO98/diehao-cloud) — 专注云端无头核心（`cloud-server/` Rust 核心 + `cloud-web/` PWA 前端 + FTS5 共享笔记 + ntfy 推送 + 远程 Chrome 桥接），**不建议下载**
+> - **本地客户端实验版（已独立分仓）**：[ZOO98/multi-agent-account-manager](https://github.com/ZOO98/multi-agent-account-manager) — 桌面端 / 移动端本地客户端实验分支，**不建议下载**
+> - **DSH 配套插件（已独立分仓）**：[ZOO98/diehao-dsh-plugin](https://github.com/ZOO98/diehao-dsh-plugin) — 个人实验性配套插件集，**不建议下载**
 >
 > 如需稳定可用的「叠号」，请直接前往原作者 **`@ldjx7`** 的官方仓库 **[ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager)**（[Apache-2.0](./LICENSE)）获取官方版本。完整来源与修改清单见 [NOTICE](./NOTICE)。
 >
-> **云端实验版定位说明**：本仓库派生自上游「叠号」及 [ZOO98/multi-agent-account-manager](https://github.com/ZOO98/multi-agent-account-manager)，专注于云端无头常驻核心（Cloud-First Muse 协议引擎 + 多端实时增量同步 + 独立推送信令 + 多助手共享笔记 + 协议/网页端同代理无缝切换），并按个人需求裁剪对外 API 网关、创意画布与无关平台模块。上游原始代码及对其的修改均严格沿用 [Apache-2.0](./LICENSE)，仅 ZOO98 独立新增模块采用 [MITNC-1.1（MIT + No Capture）](./LICENSE-MITNC)。
+> **开源协议说明**：上游原始代码及对其的修改均严格沿用 [Apache-2.0](./LICENSE)；ZOO98 独立新增的云端服务端（`cloud-server/`）、Web 前端（`cloud-web/`）及扩展模块全部采用 **[MITNC-1.1（MIT + No Capture License，反 Anthropic / No Claude 协议正式版）](./LICENSE-MITNC)**。
 
 # 叠号（Multi-Agent Account Manager）
 

@@ -38,14 +38,15 @@ following areas for personal workflows and self-built releases:
 
 Independent New Modules Added by ZOO98
 --------------------------------------
-The following newly authored standalone modules are Copyright (c) 2026 ZOO98
+The following newly authored standalone modules are Copyright (c) 2026-2027 ZOO98
 and are additionally accompanied by the MIT + No Capture License (MITNC-1.1,
 SPDX-License-Identifier: LicenseRef-MITNC-1.1; see ./LICENSE-MITNC):
 
+- `cloud-server/` — Headless Diehao Cloud Server (Muse protocol runner, FTS5 notes, ntfy push, Remote Chrome Bridge)
+- `cloud-web/` — AGY-style Cloud PWA web frontend
 - `src-tauri/src/brain_workspace.rs` — Local file-based Brain Workspace engine
 - `src-tauri/src/butler_tools.rs` — Cross-platform built-in control tools & HTTP MCP loop
 - `src-tauri/src/dm_agent.rs` — Silent cross-agent direct messaging channel (`dm_action`)
-- `src-tauri/src/local_gateway.rs` — Open-source Local HTTP API Gateway (OpenAI / Anthropic / Muse Multimodal reverse proxy)
 - `src-tauri/src/vault_agent.rs` — Zero-plaintext local secret broker (`vault_action`)
 
 Disclaimer
